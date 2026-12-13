@@ -25,6 +25,7 @@
 # Strategy:
 # 1. Perform zfs send on the cli with the order of the snapshots reversed
 # 2. Perform zfs send using libzfs with the order of the snapshots reversed
+# 3. Check that a missing incremental source leaves stdin open in libzfs
 #
 
 verify_runnable "both"
@@ -47,6 +48,6 @@ log_must zfs snap $testfs@snap1
 log_mustnot eval "zfs send -i $testfs@snap1 $testfs@snap0 > /dev/null"
 
 # Test bad send with libzfs/libzfs_core
-log_must badsend $testfs@snap0 $testfs@snap1
+log_must badsend $testfs@snap0 $testfs@snap1 < /dev/null
 
 log_pass "Send with invalid options fails gracefully."

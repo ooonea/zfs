@@ -98,8 +98,6 @@ main(int argc, char const * const argv[])
 	printf("zfs_send(\"%s\", \"%s\"): %s\n",
 	    tofull, fromfull, libzfs_error_description(zhdl));
 
-	zfs_close(zhp);
-
 	/*
 	 * Exercise EXDEV in dmu_send.
 	 */
@@ -123,6 +121,17 @@ main(int argc, char const * const argv[])
 	printf("lzc_send_space_resume_redacted(\"%s\", \"%s\"): %s\n",
 	    fromfull, tofull, strerror(error));
 
+	/* An early send error must leave the caller's stdin open. */
+	if (fcntl(STDIN_FILENO, F_GETFD) == -1)
+		err(EX_OSERR, "stdin before zfs_send");
+	error = zfs_send(zhp, "missing", tosnap, &flags, fd, NULL, NULL, NULL);
+	if (error == 0 || libzfs_errno(zhdl) != EZFS_NOENT)
+		errx(EX_OSERR, "zfs_send from missing snapshot returned %d "
+		    "with libzfs error %d", error, libzfs_errno(zhdl));
+	if (fcntl(STDIN_FILENO, F_GETFD) == -1)
+		err(EX_OSERR, "stdin after zfs_send from missing snapshot");
+
+	zfs_close(zhp);
 	close(fd);
 	libzfs_fini(zhdl);
 	free((void *)fsname);

@@ -2362,7 +2362,7 @@ zfs_send_cb_impl(zfs_handle_t *zhp, const char *fromsnap, const char *tosnap,
     void *cb_arg, nvlist_t **debugnvp)
 {
 	char errbuf[ERRBUFLEN];
-	send_dump_data_t sdd = { 0 };
+	send_dump_data_t sdd = { .cleanup_fd = -1 };
 	int err = 0;
 	nvlist_t *fss = NULL;
 	avl_tree_t *fsavl = NULL;
