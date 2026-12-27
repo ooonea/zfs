@@ -35,6 +35,7 @@
 #include <sys/dmu.h>
 #include <sys/dsl_prop.h>
 #include <sys/dsl_dataset.h>
+#include <sys/dsl_crypt.h>
 #include <sys/dsl_deleg.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
@@ -54,6 +55,9 @@
 #include <sys/zpl.h>
 #include <linux/vfs_compat.h>
 #include <linux/fs.h>
+#ifdef HAVE_QUOTACTL_OPS
+#include <linux/quota.h>
+#endif
 #include "zfs_comutil.h"
 
 vfs_t *
@@ -118,6 +122,7 @@ atime_changed_cb(void *arg, uint64_t newval)
 
 	if (sb == NULL)
 		return;
+	zfsvfs->z_vfs->vfs_atime = newval;
 	/*
 	 * Update SB_NOATIME bit in VFS super block.  Since atime update is
 	 * determined by atime_needs_update(), atime_needs_update() needs to
@@ -186,7 +191,13 @@ blksz_changed_cb(void *arg, uint64_t newval)
 	ASSERT3U(newval, >=, SPA_MINBLOCKSIZE);
 	ASSERT(ISP2(newval));
 
-	zfsvfs->z_max_blksz = newval;
+	/*
+	 * A record size above what the encryption suite can encrypt in
+	 * one operation still applies to the dataset, but files get the
+	 * largest block size the suite allows.
+	 */
+	zfsvfs->z_max_blksz = MIN(newval,
+	    dsl_dataset_max_blksz(dmu_objset_ds(zfsvfs->z_os)));
 }
 
 static void
@@ -267,8 +278,10 @@ zfs_register_callbacks(vfs_t *vfsp)
 	objset_t *os = NULL;
 	zfsvfs_t *zfsvfs = NULL;
 	int error = 0;
+	boolean_t atime;
 
 	ASSERT(vfsp);
+	atime = vfsp->vfs_atime;
 	zfsvfs = vfsp->vfs_data;
 	ASSERT(zfsvfs);
 	os = zfsvfs->z_os;
@@ -340,7 +353,7 @@ zfs_register_callbacks(vfs_t *vfsp)
 	if (vfsp->vfs_do_xattr)
 		xattr_changed_cb(zfsvfs, vfsp->vfs_xattr);
 	if (vfsp->vfs_do_atime)
-		atime_changed_cb(zfsvfs, vfsp->vfs_atime);
+		atime_changed_cb(zfsvfs, atime);
 	if (vfsp->vfs_do_relatime)
 		relatime_changed_cb(zfsvfs, vfsp->vfs_relatime);
 	if (vfsp->vfs_do_nbmand)
@@ -445,8 +458,12 @@ zfsvfs_init(zfsvfs_t *zfsvfs, objset_t *os)
 	zfsvfs->z_os = os;
 
 	error = zfs_get_zplprop(os, ZFS_PROP_VERSION, &zfsvfs->z_version);
+	if (error == 0)
+		error = ZINJECT_POINT(dmu_objset_spa(os),
+		    "zfsvfs_init:fail", NULL);
 	if (error != 0)
 		return (error);
+
 	if (zfsvfs->z_version >
 	    zfs_zpl_version_map(spa_version(dmu_objset_spa(os)))) {
 		(void) printk("Can't mount a version %lld file system "
@@ -621,14 +638,14 @@ zfsvfs_create_hold(const char *osname, zfsvfs_t **zfvp)
 
 	zfsvfs = kmem_zalloc(sizeof (zfsvfs_t), KM_SLEEP);
 
-	error = dmu_objset_hold_flags(osname, B_TRUE, zfsvfs, &os);
+	error = dmu_objset_hold_decrypt(osname, zfsvfs, &os);
 	if (error != 0) {
 		kmem_free(zfsvfs, sizeof (zfsvfs_t));
 		return (error);
 	}
 
 	if (dmu_objset_type(os) != DMU_OST_ZFS) {
-		dmu_objset_rele_flags(os, B_TRUE, zfsvfs);
+		dmu_objset_rele_decrypt(os, zfsvfs);
 		kmem_free(zfsvfs, sizeof (zfsvfs_t));
 		return (EINVAL);
 	}
@@ -696,7 +713,7 @@ zfsvfs_create_impl(zfsvfs_t **zfvp, zfsvfs_t *zfsvfs, objset_t *os)
 	error = zfsvfs_init(zfsvfs, os);
 	if (error != 0) {
 		if (zfsvfs->z_use_hold)
-			dmu_objset_rele_flags(os, B_TRUE, zfsvfs);
+			dmu_objset_rele_decrypt(os, zfsvfs);
 		else
 			dmu_objset_disown(os, B_TRUE, zfsvfs);
 		*zfvp = NULL;
@@ -1483,6 +1500,20 @@ zfs_domount(struct super_block *sb, const char *osname,
 	sb->s_op = &zpl_super_operations;
 	sb->s_xattr = zpl_xattr_handlers;
 	sb->s_export_op = &zpl_export_operations;
+#if defined(HAVE_QUOTACTL_OPS) && defined(CONFIG_QUOTA)
+	/*
+	 * Hook up Linux VFS quota control operations and advertise supported
+	 * quota types (user, group, and optional project quotas) so the VFS
+	 * quota layer permits quotactl_fd(2) requests.
+	 */
+	sb->s_qcop = &zpl_quotactl_operations;
+#ifdef HAVE_SUPER_BLOCK_S_QUOTA_TYPES
+	sb->s_quota_types = QTYPE_MASK_USR | QTYPE_MASK_GRP;
+#if defined(QTYPE_MASK_PRJ)
+	sb->s_quota_types |= QTYPE_MASK_PRJ;
+#endif
+#endif
+#endif /* HAVE_QUOTACTL_OPS && CONFIG_QUOTA */
 
 #ifdef HAVE_SET_DEFAULT_D_OP
 	set_default_d_op(sb, &zpl_dentry_operations);
@@ -1522,6 +1553,7 @@ zfs_domount(struct super_block *sb, const char *osname,
 	error = zfs_root(zfsvfs, &root_inode);
 	if (error) {
 		/* Caller still owns vfs_t; detach before zfs_umount(). */
+		zfs_unregister_callbacks(zfsvfs);
 		zfsvfs->z_vfs = NULL;
 		(void) zfs_umount(sb);
 		zfsvfs = NULL; /* avoid double-free; first in zfs_umount */
@@ -1532,6 +1564,7 @@ zfs_domount(struct super_block *sb, const char *osname,
 	sb->s_root = d_make_root(root_inode);
 	if (sb->s_root == NULL) {
 		/* Caller still owns vfs_t; detach before zfs_umount(). */
+		zfs_unregister_callbacks(zfsvfs);
 		zfsvfs->z_vfs = NULL;
 		(void) zfs_umount(sb);
 		zfsvfs = NULL; /* avoid double-free; first in zfs_umount */
@@ -1551,6 +1584,7 @@ out:
 			 * the mount options vfs_t. Remove them from zfsvfs
 			 * so we don't try to free them.
 			 */
+			zfs_unregister_callbacks(zfsvfs);
 			zfsvfs->z_vfs = NULL;
 
 			dmu_objset_disown(zfsvfs->z_os, B_TRUE, zfsvfs);
@@ -1854,13 +1888,25 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 	dsl_pool_config_enter(dp, FTAG);
 	VERIFY0(dmu_objset_from_ds(ds, &os));
 	dsl_pool_config_exit(dp, FTAG);
+	/* Unmounting after a failed resume uses z_os. */
+	zfsvfs->z_os = os;
+
+	/*
+	 * After a rollback or receive, the objset may have been read from
+	 * disk again, so check its MACs before anything dirties it.
+	 */
+	err = dmu_objset_authenticate(os);
+	if (err != 0)
+		goto bail;
 
 	err = zfsvfs_init(zfsvfs, os);
 	if (err != 0)
 		goto bail;
 
 	ds->ds_dir->dd_activity_cancelled = B_FALSE;
-	VERIFY0(zfsvfs_setup(zfsvfs, B_FALSE));
+	err = zfsvfs_setup(zfsvfs, B_FALSE);
+	if (err != 0)
+		goto bail;
 
 	zfs_set_fuid_feature(zfsvfs);
 	zfsvfs->z_rollback_time = jiffies;
@@ -1926,8 +1972,25 @@ zfs_resume_fs(zfsvfs_t *zfsvfs, dsl_dataset_t *ds)
 	shrink_dcache_sb(zfsvfs->z_sb);
 
 bail:
-	if (err != 0)
+	if (err != 0) {
 		zfsvfs->z_unmounted = B_TRUE;
+
+		/*
+		 * Drop the references zfs_suspend_fs() took, so that
+		 * unmount can drain z_all_znodes.  zfs_zrele_async() never
+		 * frees a znode here: the last iput runs from a taskq, and
+		 * eviction waits for z_teardown_inactive_lock.
+		 */
+		mutex_enter(&zfsvfs->z_znodes_lock);
+		for (zp = list_head(&zfsvfs->z_all_znodes); zp != NULL;
+		    zp = list_next(&zfsvfs->z_all_znodes, zp)) {
+			if (zp->z_suspended) {
+				zp->z_suspended = B_FALSE;
+				zfs_zrele_async(zp);
+			}
+		}
+		mutex_exit(&zfsvfs->z_znodes_lock);
+	}
 
 	/* release the VFS ops */
 	rw_exit(&zfsvfs->z_teardown_inactive_lock);

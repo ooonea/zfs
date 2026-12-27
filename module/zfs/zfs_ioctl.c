@@ -320,11 +320,20 @@ zfs_get_zoned_uid(const char *dataset, char *root_out, size_t root_size)
 		error = dsl_prop_get(path, "zoned_uid", 8, 1,
 		    &zoned_uid_val, setpoint);
 
-		if (error == 0 && zoned_uid_val != 0) {
-			if (root_out != NULL)
-				(void) strlcpy(root_out, setpoint, root_size);
+		if (error == 0) {
+			if (zoned_uid_val != 0 &&
+			    zone_dataset_uid_check(kcred, zoned_uid_val) != 0)
+				return (0);
+			if (zoned_uid_val != 0 && root_out != NULL) {
+				const char *root =
+				    dsl_prop_setpoint_is_direct(path,
+				    setpoint) ? path : setpoint;
+				(void) strlcpy(root_out, root, root_size);
+			}
 			return ((uid_t)zoned_uid_val);
 		}
+		if (error != ENOENT)
+			return (0);
 
 		slash = strrchr(path, '/');
 		if (slash == NULL)
@@ -680,10 +689,13 @@ zfs_secpolicy_setprop(const char *dsname, zfs_prop_t prop, nvpair_t *propval,
 		    prop == ZFS_PROP_SNAPSHOT_LIMIT) {
 			char setpoint[ZFS_MAX_DATASET_NAME_LEN];
 			uint64_t zoned_uid_val = 0;
-			if (dsl_prop_get(dsname, "zoned_uid", 8, 1,
-			    &zoned_uid_val, setpoint) == 0 &&
-			    zoned_uid_val != 0 &&
-			    strcmp(dsname, setpoint) == 0)
+			int error;
+
+			error = dsl_prop_get(dsname, "zoned_uid", 8, 1,
+			    &zoned_uid_val, setpoint);
+			if (error != 0)
+				return (error);
+			if (dsl_prop_setpoint_is_direct(dsname, setpoint))
 				return (SET_ERROR(EPERM));
 		}
 		return (zfs_secpolicy_zoned_uid_deleg(dsname,
@@ -1679,7 +1691,7 @@ zfsvfs_rele(zfsvfs_t *zfsvfs, const void *tag)
 			 * teardown lock) so that dmu_objset_rele() can exit it.
 			 */
 			dsl_pool_config_enter(dmu_objset_pool(os), zfsvfs);
-			dmu_objset_rele_flags(os, B_TRUE, zfsvfs);
+			dmu_objset_rele_decrypt(os, zfsvfs);
 		} else {
 			dmu_objset_disown(os, B_TRUE, zfsvfs);
 		}
@@ -2229,16 +2241,16 @@ zfs_ioc_obj_to_path(zfs_cmd_t *zc)
 	int error;
 
 	/* XXX reading from objset not owned */
-	if ((error = dmu_objset_hold_flags(zc->zc_name, B_TRUE,
-	    FTAG, &os)) != 0)
+	if ((error = dmu_objset_hold_decrypt_unauthenticated(zc->zc_name, FTAG,
+	    &os)) != 0)
 		return (error);
 	if (dmu_objset_type(os) != DMU_OST_ZFS) {
-		dmu_objset_rele_flags(os, B_TRUE, FTAG);
+		dmu_objset_rele_decrypt(os, FTAG);
 		return (SET_ERROR(EINVAL));
 	}
 	error = zfs_obj_to_path(os, zc->zc_obj, zc->zc_value,
 	    sizeof (zc->zc_value));
-	dmu_objset_rele_flags(os, B_TRUE, FTAG);
+	dmu_objset_rele_decrypt(os, FTAG);
 
 	return (error);
 }
@@ -2269,11 +2281,11 @@ zfs_ioc_obj_to_stats(zfs_cmd_t *zc)
 	nvlist_t *nv = NULL;
 
 	/* XXX reading from objset not owned */
-	if ((error = dmu_objset_hold_flags(zc->zc_name, B_TRUE,
-	    FTAG, &os)) != 0)
+	if ((error = dmu_objset_hold_decrypt_unauthenticated(zc->zc_name, FTAG,
+	    &os)) != 0)
 		return (error);
 	if (dmu_objset_type(os) != DMU_OST_ZFS) {
-		dmu_objset_rele_flags(os, B_TRUE, FTAG);
+		dmu_objset_rele_decrypt(os, FTAG);
 		return (SET_ERROR(EINVAL));
 	}
 
@@ -2282,7 +2294,7 @@ zfs_ioc_obj_to_stats(zfs_cmd_t *zc)
 
 	error = zfs_obj_to_stats(os, zc->zc_obj, &zc->zc_stat, zc->zc_value,
 	    sizeof (zc->zc_value), nv);
-	dmu_objset_rele_flags(os, B_TRUE, FTAG);
+	dmu_objset_rele_decrypt(os, FTAG);
 
 	if (nv != NULL) {
 		int tmp = put_nvlist(zc, nv);
@@ -3063,31 +3075,9 @@ zfs_prop_set_special(const char *dsname, zprop_source_t source,
 		break;
 	}
 	case ZFS_PROP_ZONED_UID:
-	{
-		if (intval >= MAXUID) {
+		if (intval >= MAXUID)
 			err = SET_ERROR(EINVAL);
-			break;
-		}
-		uint64_t old_uid = 0;
-		(void) dsl_prop_get(dsname, "zoned_uid", 8, 1, &old_uid, NULL);
-		if (old_uid != 0)
-			(void) zone_dataset_detach_uid(CRED(), dsname,
-			    (uid_t)old_uid);
-		if (intval != 0) {
-			err = zone_dataset_attach_uid(CRED(), dsname,
-			    (uid_t)intval);
-			if (err == ENXIO)
-				err = ZFS_ERR_NO_USER_NS_SUPPORT;
-			if (err != 0)
-				break;
-		}
-		/*
-		 * Set err to -1 to force the zfs_set_prop_nvlist code down the
-		 * default path to set the value in the nvlist.
-		 */
-		err = -1;
 		break;
-	}
 	default:
 		err = -1;
 	}
@@ -3980,6 +3970,7 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	dmu_objset_type_t type;
 	boolean_t is_insensitive = B_FALSE;
 	dsl_crypto_params_t *dcp = NULL;
+	uint64_t volblocksize = 0;
 
 	type = (dmu_objset_type_t)fnvlist_lookup_int32(innvl, "type");
 	(void) nvlist_lookup_nvlist(innvl, "props", &nvprops);
@@ -4008,7 +3999,7 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		return (SET_ERROR(EINVAL));
 
 	if (type == DMU_OST_ZVOL) {
-		uint64_t volsize, volblocksize;
+		uint64_t volsize;
 
 		if (nvprops == NULL)
 			return (SET_ERROR(EINVAL));
@@ -4066,8 +4057,21 @@ zfs_ioc_create(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 	 * It would be nice to do this atomically.
 	 */
 	if (error == 0) {
-		error = zfs_set_prop_nvlist(fsname, ZPROP_SRC_LOCAL,
-		    nvprops, outnvl);
+		/*
+		 * zvol_create_cb() took volblocksize out of nvprops, so
+		 * zfs_check_settable() never sees it: check it against the
+		 * encryption suite the volume was created with.
+		 */
+		if (type == DMU_OST_ZVOL &&
+		    volblocksize > SPA_OLD_MAXBLOCKSIZE &&
+		    (error = dsl_crypto_check_blksz(fsname,
+		    volblocksize)) != 0) {
+			fnvlist_add_int32(outnvl,
+			    zfs_prop_to_name(ZFS_PROP_VOLBLOCKSIZE), error);
+		} else {
+			error = zfs_set_prop_nvlist(fsname, ZPROP_SRC_LOCAL,
+			    nvprops, outnvl);
+		}
 		if (error != 0) {
 			spa_t *spa;
 			int error2;
@@ -4716,14 +4720,6 @@ zfs_ioc_destroy(zfs_cmd_t *zc)
 	if (strchr(zc->zc_name, '@')) {
 		err = dsl_destroy_snapshot(zc->zc_name, zc->zc_defer_destroy);
 	} else {
-		/*
-		 * Save zoned_uid before destroying so we can clean up
-		 * kernel-side zone tracking after a successful destroy.
-		 */
-		uint64_t zoned_uid = 0;
-		(void) dsl_prop_get(zc->zc_name, "zoned_uid",
-		    8, 1, &zoned_uid, NULL);
-
 		err = dsl_destroy_head(zc->zc_name);
 		if (err == EEXIST) {
 			/*
@@ -4754,10 +4750,6 @@ zfs_ioc_destroy(zfs_cmd_t *zc)
 				err = SET_ERROR(EEXIST);
 		}
 
-		if (err == 0 && zoned_uid != 0) {
-			(void) zone_dataset_detach_uid(kcred,
-			    zc->zc_name, (uid_t)zoned_uid);
-		}
 	}
 
 	return (err);
@@ -5152,9 +5144,12 @@ zfs_ioc_rollback(const char *fsname, nvlist_t *innvl, nvlist_t *outnvl)
 		}
 		zfs_vfs_rele(zfsvfs);
 	} else if (zvol_suspend(fsname, &zv) == 0) {
+		int resume_err;
+
 		error = dsl_dataset_rollback(fsname, target, zvol_tag(zv),
 		    outnvl);
-		zvol_resume(zv);
+		resume_err = zvol_resume(zv);
+		error = error ? error : resume_err;
 	} else {
 		error = dsl_dataset_rollback(fsname, target, NULL, outnvl);
 	}
@@ -5264,23 +5259,7 @@ zfs_ioc_rename(zfs_cmd_t *zc)
 
 		return (error);
 	} else {
-		/*
-		 * For dataset renames, update kernel-side zone tracking
-		 * if the dataset has a zoned_uid delegation.  Read the
-		 * property before rename, then detach old / attach new.
-		 */
-		uint64_t zoned_uid = 0;
-		(void) dsl_prop_get(zc->zc_name, "zoned_uid",
-		    8, 1, &zoned_uid, NULL);
-
 		err = dsl_dir_rename(zc->zc_name, zc->zc_value);
-
-		if (err == 0 && zoned_uid != 0) {
-			(void) zone_dataset_detach_uid(kcred,
-			    zc->zc_name, (uid_t)zoned_uid);
-			(void) zone_dataset_attach_uid(kcred,
-			    zc->zc_value, (uid_t)zoned_uid);
-		}
 		return (err);
 	}
 }
@@ -5479,6 +5458,19 @@ zfs_check_settable(const char *dsname, nvpair_t *pair, cred_t *cr)
 			}
 			spa_close(spa, FTAG);
 		}
+		break;
+
+	case ZFS_PROP_ZONED_UID:
+		/* Only a nonzero assignment needs a namespace owner. */
+		if (nvpair_value_uint64(pair, &intval) != 0 || intval == 0)
+			break;
+		err = zone_dataset_uid_check(cr, intval);
+		if (err == ENXIO)
+			return (SET_ERROR(ZFS_ERR_NO_USER_NS_SUPPORT));
+		if (err == EINVAL)
+			return (SET_ERROR(ZFS_ERR_BADPROP));
+		if (err != 0)
+			return (SET_ERROR(err));
 		break;
 
 	case ZFS_PROP_SHARESMB:
@@ -5755,6 +5747,7 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	boolean_t first_recvd_props = B_FALSE;
 	boolean_t tofs_was_redacted;
 	zfs_file_t *input_fp;
+	spa_t *spa;
 
 	*read_bytes = 0;
 	*errflags = 0;
@@ -5763,6 +5756,17 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 
 	if ((input_fp = zfs_file_get(input_fd)) == NULL)
 		return (SET_ERROR(EBADF));
+
+	/*
+	 * Hold the pool until we are done.  The dataset is owned only while
+	 * the stream is received; if that fails, we still have to restore
+	 * the original properties, and an export must not come in between.
+	 */
+	error = spa_open(tofs, &spa, FTAG);
+	if (error != 0) {
+		zfs_file_put(input_fp);
+		return (error);
+	}
 
 	noff = off = zfs_file_off(input_fp);
 	error = dmu_recv_begin(tofs, tosnap, begin_record, force, heal,
@@ -5916,8 +5920,11 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			error = error ? error : end_err;
 			zfs_vfs_rele(zfsvfs);
 		} else if (zvol_suspend(tofs, &zv) == 0) {
+			int resume_err;
+
 			error = dmu_recv_end(&drc, zvol_tag(zv));
-			zvol_resume(zv);
+			resume_err = zvol_resume(zv);
+			error = error ? error : resume_err;
 		} else {
 			error = dmu_recv_end(&drc, NULL);
 		}
@@ -5978,8 +5985,9 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 			 * system, we can't clear the $hasrecvd flag.
 			 */
 			*errflags |= ZPROP_ERR_NORESTORE;
-		} else if (first_recvd_props) {
-			dsl_prop_unset_hasrecvd(tofs);
+		} else if (first_recvd_props &&
+		    dsl_prop_unset_hasrecvd(tofs) != 0) {
+			*errflags |= ZPROP_ERR_NORESTORE;
 		}
 
 		if (origrecvd == NULL && !drc.drc_newfs) {
@@ -6061,6 +6069,7 @@ zfs_ioc_recv_impl(char *tofs, char *tosnap, const char *origin,
 	}
 out:
 	zfs_file_put(input_fp);
+	spa_close(spa, FTAG);
 	nvlist_free(origrecvd);
 	nvlist_free(origprops);
 
@@ -6551,6 +6560,45 @@ zfs_ioc_inject_list_next(zfs_cmd_t *zc)
 	return (error);
 }
 
+/*
+ * Waits for an injection event to occur (event injected or handler add/remove).
+ * innvl: {
+ *   "state": wait state token
+ *   "timeout": how long to wait in nanoseconds (ignored unless "state" given;
+ *              if omitted, wait until an event occurs or a signal is caught)
+ * }
+ * outnvl: {
+ *   "state": wait state token
+ * }
+ * Returns 0, EINTR, or ETIMEDOUT.
+ */
+static const zfs_ioc_key_t zfs_keys_wait_inject[] = {
+	{"state",	DATA_TYPE_UINT64,	ZK_OPTIONAL},
+	{"timeout",	DATA_TYPE_HRTIME,	ZK_OPTIONAL},
+};
+
+static int
+zfs_ioc_wait_inject(const char *name, nvlist_t *innvl, nvlist_t *outnvl)
+{
+	(void) name;
+	uint64_t state;
+	hrtime_t timeout;
+	int error;
+
+	if (nvlist_lookup_uint64(innvl, "state", &state) != 0) {
+		state = 0;
+		timeout = 0;
+	} else if (nvlist_lookup_hrtime(innvl, "timeout", &timeout) != 0) {
+		/* No timeout: wait until an event or a signal. */
+		timeout = INT64_MAX;
+	}
+
+	error = zio_inject_wait(&state, timeout);
+	fnvlist_add_uint64(outnvl, "state", state);
+
+	return (error);
+}
+
 static int
 zfs_ioc_error_log(zfs_cmd_t *zc)
 {
@@ -6905,7 +6953,7 @@ zfs_ioc_userspace_upgrade(zfs_cmd_t *zc)
 		objset_t *os;
 
 		/* XXX kind of reading contents without owning */
-		error = dmu_objset_hold_flags(zc->zc_name, B_TRUE, FTAG, &os);
+		error = dmu_objset_hold_decrypt(zc->zc_name, FTAG, &os);
 		if (error != 0)
 			return (error);
 
@@ -6944,7 +6992,7 @@ zfs_ioc_id_quota_upgrade(zfs_cmd_t *zc)
 	objset_t *os;
 	int error;
 
-	error = dmu_objset_hold_flags(zc->zc_name, B_TRUE, FTAG, &os);
+	error = dmu_objset_hold_decrypt(zc->zc_name, FTAG, &os);
 	if (error != 0)
 		return (error);
 
@@ -8247,6 +8295,10 @@ zfs_ioctl_init(void)
 	    zfs_ioc_clear_fault, zfs_secpolicy_inject);
 	zfs_ioctl_register_pool_meta(ZFS_IOC_INJECT_LIST_NEXT,
 	    zfs_ioc_inject_list_next, zfs_secpolicy_inject);
+	zfs_ioctl_register("wait_inject", ZFS_IOC_WAIT_INJECT,
+	    zfs_ioc_wait_inject, zfs_secpolicy_inject,
+	    NO_NAME, POOL_CHECK_NONE, B_FALSE, B_FALSE,
+	    zfs_keys_wait_inject, ARRAY_SIZE(zfs_keys_wait_inject));
 
 	/*
 	 * pool destroy, and export don't log the history as part of
@@ -8651,6 +8703,8 @@ zfsdev_ioctl_common(uint_t vecnum, zfs_cmd_t *zc, int flag)
 	zc->zc_name[sizeof (zc->zc_name) - 1] = '\0';
 	zc->zc_value[sizeof (zc->zc_value) - 1] = '\0';
 	zc->zc_string[sizeof (zc->zc_string) - 1] = '\0';
+	zc->zc_inject_record.zi_func[
+	    sizeof (zc->zc_inject_record.zi_func) - 1] = '\0';
 
 	/*
 	 * Ensure that all pool/dataset names are valid before we pass down to

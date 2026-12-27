@@ -1326,7 +1326,9 @@ dbuf_whichblock(const dnode_t *dn, const int64_t level, const uint64_t offset)
 
 /*
  * This function is used to lock the parent of the provided dbuf. This should be
- * used when modifying or reading db_blkptr.
+ * used when modifying or reading db_blkptr. The caller must prevent
+ * dnode_increase_indirection() from reassigning db->db_parent (by holding
+ * dn_struct_rwlock, db->db_mtx, or running in syncing context).
  */
 db_lock_type_t
 dmu_buf_lock_parent(dmu_buf_impl_t *db, krw_t rw, const void *tag)
@@ -2032,10 +2034,10 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 	uint64_t txg = tx->tx_txg;
 	avl_index_t where;
 	dbuf_dirty_record_t *dr;
+	boolean_t dropped;
 
-	if (end_blkid > dn->dn_maxblkid &&
-	    !(start_blkid == DMU_SPILL_BLKID || end_blkid == DMU_SPILL_BLKID))
-		end_blkid = dn->dn_maxblkid;
+	if (!(start_blkid == DMU_SPILL_BLKID || end_blkid == DMU_SPILL_BLKID))
+		end_blkid = MIN(end_blkid, dnode_maxblkid(dn));
 	dprintf_dnode(dn, "start=%llu end=%llu\n", (u_longlong_t)start_blkid,
 	    (u_longlong_t)end_blkid);
 
@@ -2061,6 +2063,7 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 
 		/* found a level 0 buffer in the range */
 		mutex_enter(&db->db_mtx);
+		dropped = (dbuf_find_dirty_eq(db, txg) != NULL);
 		if (dbuf_undirty(db, tx)) {
 			/* mutex has been dropped and dbuf destroyed */
 			continue;
@@ -2070,6 +2073,21 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 		    db->db_state == DB_NOFILL ||
 		    db->db_state == DB_EVICTING) {
 			ASSERT0P(db->db.db_data);
+			/*
+			 * A read of a NOFILL dbuf with dirty records needs a
+			 * clone at their head (dmu_buf_get_bp_from_dbuf()).
+			 * If dbuf_undirty() dropped this txg's record, an
+			 * older record that is not a clone may be left there,
+			 * and reads would fail with EIO. As UNCACHED, reads
+			 * see the pending free. A NOFILL dbuf with no record
+			 * of this txg may not be dirtied yet (see
+			 * dmu_buf_will_clone_or_dio()) and is left alone.
+			 */
+			if (dropped && db->db_state == DB_NOFILL) {
+				ASSERT0P(dbuf_find_dirty_eq(db, txg));
+				db->db_state = DB_UNCACHED;
+				DTRACE_SET_STATE(db, "freed a cloned block");
+			}
 			mutex_exit(&db->db_mtx);
 			continue;
 		}
@@ -2090,13 +2108,12 @@ dbuf_free_range(dnode_t *dn, uint64_t start_blkid, uint64_t end_blkid,
 		if (dr != NULL) {
 			if (dr->dr_txg == txg) {
 				/*
-				 * This buffer is "in-use", re-adjust the file
-				 * size to reflect that this buffer may
-				 * contain new data when we sync.
+				 * This buffer is "in-use".  dbuf_dirty()
+				 * has already made dn_maxblkid cover it,
+				 * so it will be written when we sync.
 				 */
-				if (db->db_blkid != DMU_SPILL_BLKID &&
-				    db->db_blkid > dn->dn_maxblkid)
-					dn->dn_maxblkid = db->db_blkid;
+				ASSERT(db->db_blkid == DMU_SPILL_BLKID ||
+				    db->db_blkid <= dnode_maxblkid(dn));
 				dbuf_unoverride(dr);
 			} else {
 				/*
@@ -2289,9 +2306,9 @@ dbuf_dirty_record_t *
 dbuf_dirty_lightweight(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx)
 {
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
-	IMPLY(dn->dn_objset->os_raw_receive, dn->dn_maxblkid >= blkid);
+	IMPLY(dn->dn_objset->os_raw_receive, dnode_maxblkid(dn) >= blkid);
 	dnode_new_blkid(dn, blkid, tx, B_TRUE, B_FALSE);
-	ASSERT(dn->dn_maxblkid >= blkid);
+	ASSERT3U(dnode_maxblkid(dn), >=, blkid);
 
 	dbuf_dirty_record_t *dr = kmem_zalloc(sizeof (*dr), KM_SLEEP);
 	list_link_init(&dr->dr_dirty_node);
@@ -2365,8 +2382,14 @@ dbuf_dirty_lightweight(dnode_t *dn, uint64_t blkid, dmu_tx_t *tx)
 	return (dr);
 }
 
-dbuf_dirty_record_t *
-dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
+/*
+ * Dirty the buffer in the txg of tx.  A rewrite, of level 0 only, leaves a
+ * buffer already dirty in that txg as it is, and otherwise marks the dirty
+ * record it creates, under db_mtx: a write that dirties the buffer before or
+ * after is never taken for the rewrite (dbuf_redirty() clears the mark).
+ */
+static dbuf_dirty_record_t *
+dbuf_dirty_impl(dmu_buf_impl_t *db, dmu_tx_t *tx, boolean_t rewrite)
 {
 	dnode_t *dn;
 	objset_t *os;
@@ -2376,6 +2399,7 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 
 	ASSERT(tx->tx_txg != 0);
 	ASSERT(!zfs_refcount_is_zero(&db->db_holds));
+	ASSERT(!rewrite || db->db_level == 0);
 	DMU_TX_DIRTY_BUF(tx, db);
 
 	DB_DNODE_ENTER(db);
@@ -2397,6 +2421,27 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 	if (dn->dn_objset->os_dsl_dataset != NULL)
 		rrw_exit(&dn->dn_objset->os_dsl_dataset->ds_bp_rwlock, FTAG);
 #endif
+
+	/*
+	 * Make dn_maxblkid cover this block before its dirty record becomes
+	 * visible, since others may then skip this, while reads and frees
+	 * treat blocks beyond dn_maxblkid as holes.  The writer lock is
+	 * needed only to grow dn_nlevels, and must be taken before db_mtx.
+	 */
+	if (db->db_level == 0 && db->db_blkid != DMU_BONUS_BLKID &&
+	    db->db_blkid != DMU_SPILL_BLKID) {
+		IMPLY(dn->dn_objset->os_raw_receive,
+		    dnode_maxblkid(dn) >= db->db_blkid);
+		if (!dnode_new_blkid_fast(dn, db->db_blkid, tx)) {
+			boolean_t held = RW_WRITE_HELD(&dn->dn_struct_rwlock);
+
+			if (!held)
+				rw_enter(&dn->dn_struct_rwlock, RW_WRITER);
+			dnode_new_blkid(dn, db->db_blkid, tx, B_FALSE, B_FALSE);
+			if (!held)
+				rw_exit(&dn->dn_struct_rwlock);
+		}
+	}
 
 	mutex_enter(&db->db_mtx);
 	/*
@@ -2421,7 +2466,8 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 	if (dr_next && dr_next->dr_txg == tx->tx_txg) {
 		DB_DNODE_EXIT(db);
 
-		dbuf_redirty(dr_next);
+		if (!rewrite)
+			dbuf_redirty(dr_next);
 		mutex_exit(&db->db_mtx);
 		return (dr_next);
 	}
@@ -2487,6 +2533,7 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 			ASSERT(data_old != NULL);
 		}
 		dr->dt.dl.dr_data = data_old;
+		dr->dt.dl.dr_rewrite = rewrite;
 	} else {
 		mutex_init(&dr->dt.di.dr_mtx, NULL, MUTEX_NOLOCKDEP, NULL);
 		list_create(&dr->dt.di.dr_children,
@@ -2565,13 +2612,7 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 	    dn->dn_next_nlevels[(tx->tx_txg-2) & TXG_MASK] > db->db_level);
 
 
-	if (db->db_level == 0) {
-		ASSERT(!db->db_objset->os_raw_receive ||
-		    dn->dn_maxblkid >= db->db_blkid);
-		dnode_new_blkid(dn, db->db_blkid, tx,
-		    drop_struct_rwlock, B_FALSE);
-		ASSERT(dn->dn_maxblkid >= db->db_blkid);
-	}
+	IMPLY(db->db_level == 0, dnode_maxblkid(dn) >= db->db_blkid);
 
 	if (db->db_level+1 < dn->dn_nlevels) {
 		dmu_buf_impl_t *parent = db->db_parent;
@@ -2622,6 +2663,12 @@ dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
 	dnode_setdirty(dn, tx);
 	DB_DNODE_EXIT(db);
 	return (dr);
+}
+
+dbuf_dirty_record_t *
+dbuf_dirty(dmu_buf_impl_t *db, dmu_tx_t *tx)
+{
+	return (dbuf_dirty_impl(db, tx, B_FALSE));
 }
 
 static void
@@ -2825,6 +2872,7 @@ void
 dmu_buf_will_rewrite(dmu_buf_t *db_fake, dmu_tx_t *tx)
 {
 	dmu_buf_impl_t *db = (dmu_buf_impl_t *)db_fake;
+	dmu_flags_t flags = DMU_READ_NO_PREFETCH;
 
 	ASSERT(tx->tx_txg != 0);
 	ASSERT(!zfs_refcount_is_zero(&db->db_holds));
@@ -2840,17 +2888,18 @@ dmu_buf_will_rewrite(dmu_buf_t *db_fake, dmu_tx_t *tx)
 	}
 	mutex_exit(&db->db_mtx);
 
-	/*
-	 * The dbuf is not dirty, so we need to make it dirty and
-	 * mark it for rewrite (preserve logical birth time).
-	 */
-	dmu_buf_will_dirty_flags(db_fake, tx, DMU_READ_NO_PREFETCH);
+	DB_DNODE_ENTER(db);
+	if (RW_WRITE_HELD(&DB_DNODE(db)->dn_struct_rwlock))
+		flags |= DB_RF_HAVESTRUCT;
+	DB_DNODE_EXIT(db);
+	(void) dbuf_read(db, NULL, flags | DB_RF_MUST_SUCCEED);
 
-	mutex_enter(&db->db_mtx);
-	dbuf_dirty_record_t *dr = dbuf_find_dirty_eq(db, tx->tx_txg);
-	if (dr != NULL && db->db_level == 0)
-		dr->dt.dl.dr_rewrite = B_TRUE;
-	mutex_exit(&db->db_mtx);
+	/*
+	 * The dbuf is not dirty, so make it dirty and mark it for rewrite
+	 * (preserve logical birth time), unless it has been dirtied since:
+	 * a write must never be taken for a rewrite.
+	 */
+	(void) dbuf_dirty_impl(db, tx, db->db_level == 0);
 }
 
 boolean_t
@@ -3559,8 +3608,18 @@ dbuf_findbp(dnode_t *dn, int level, uint64_t blkid, int fail_sparse,
 
 		if (err)
 			return (err);
+		/*
+		 * Indirect blocks are never encrypted, so reading one needs
+		 * no key.  Don't decrypt the dnode here: callers that find a
+		 * block pointer for a raw operation (e.g. a raw send from a
+		 * redaction bookmark) hold the dataset without a key mapping
+		 * and would fail with EACCES.  A decrypting read of the
+		 * block itself still decrypts and authenticates the dnode
+		 * in dbuf_read().
+		 */
 		err = dbuf_read(*parentp, NULL, DB_RF_CANFAIL |
-		    DB_RF_HAVESTRUCT | DMU_READ_NO_PREFETCH);
+		    DB_RF_HAVESTRUCT | DMU_READ_NO_PREFETCH |
+		    DMU_READ_NO_DECRYPT);
 		if (err) {
 			dbuf_rele(*parentp, NULL);
 			*parentp = NULL;
@@ -3895,7 +3954,7 @@ dbuf_prefetch_impl(dnode_t *dn, int64_t level, uint64_t blkid,
 	ASSERT(blkid != DMU_BONUS_BLKID);
 	ASSERT(RW_LOCK_HELD(&dn->dn_struct_rwlock));
 
-	if (blkid > dn->dn_maxblkid)
+	if (blkid > dnode_maxblkid(dn))
 		goto no_issue;
 
 	if (level == 0 && dnode_block_freed(dn, blkid))
@@ -5232,6 +5291,9 @@ dbuf_write_done(zio_t *zio, arc_buf_t *buf, void *vdb)
 		dsl_dataset_t *ds = os->os_dsl_dataset;
 		(void) dsl_dataset_block_kill(ds, bp_orig, tx, B_TRUE);
 		dsl_dataset_block_born(ds, bp, tx);
+		if (db->db_level == 0 && db->db_blkid != DMU_BONUS_BLKID &&
+		    db->db_data_pending->dt.dl.dr_brtwrite)
+			brt_clone_born(os->os_spa, bp);
 	}
 
 	mutex_enter(&db->db_mtx);

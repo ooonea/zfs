@@ -747,6 +747,8 @@ typedef struct send_dump_data {
 	const char *tosnap;
 	char prevsnap[ZFS_MAX_DATASET_NAME_LEN];
 	uint64_t prevsnap_obj;
+	/* full name of the current filesystem's origin, if it is a clone */
+	char origin[ZFS_MAX_DATASET_NAME_LEN];
 	boolean_t seenfrom, seento, replicate, doall, fromorigin;
 	boolean_t dryrun, parsable, progress, embed_data, std_out;
 	boolean_t large_block, compress, raw, holds;
@@ -1246,11 +1248,17 @@ dump_snapshot(zfs_handle_t *zhp, void *arg)
 			*(strchr(fromds, '@') + 1) = '\0';
 			(void) strlcat(fromds, sdd->prevsnap, sizeof (fromds));
 			from = fromds;
+		} else if (fromorigin && sdd->origin[0] != '\0') {
+			/*
+			 * dump_ioctl() sends this snapshot as an incremental
+			 * from the clone's origin, so estimate it that way.
+			 */
+			from = sdd->origin;
 		}
 		if (zfs_send_space(zhp, zhp->zfs_name, from, flags,
 		    &size) == 0) {
 			send_print_verbose(fout, zhp->zfs_name,
-			    sdd->prevsnap[0] ? sdd->prevsnap : NULL,
+			    sdd->prevsnap[0] ? sdd->prevsnap : from,
 			    size, sdd->parsable);
 			sdd->size += size;
 		}
@@ -1337,6 +1345,8 @@ dump_filesystem(zfs_handle_t *zhp, send_dump_data_t *sdd)
 	sdd->seenfrom = sdd->seento = B_FALSE;
 	sdd->prevsnap[0] = '\0';
 	sdd->prevsnap_obj = 0;
+	(void) strlcpy(sdd->origin, zhp->zfs_dmustats.dds_origin,
+	    sizeof (sdd->origin));
 	if (sdd->fromsnap == NULL || missingfrom)
 		sdd->seenfrom = B_TRUE;
 
@@ -2050,6 +2060,15 @@ zfs_send_resume_impl(libzfs_handle_t *hdl, sendflags_t *flags, int outfd,
 		.flags = flags,
 		.resume_nvl = resume_nvl,
 	};
+	/*
+	 * A dry run writes no stream to outfd, so it needs no relay; and it
+	 * prints its summary to stdout, which is usually outfd.  On Linux the
+	 * relay's splice() moves outfd's file offset back to where it was when
+	 * splice() was called, so whatever is printed after the relay ends
+	 * would overwrite what was printed while it waited.
+	 */
+	if (flags->dryrun)
+		return (zfs_send_resume_impl_cb(outfd, &zsri));
 	return (lzc_send_wrapper(zfs_send_resume_impl_cb, outfd, &zsri));
 }
 
@@ -2574,6 +2593,9 @@ zfs_send(zfs_handle_t *zhp, const char *fromsnap, const char *tosnap,
 		.cb_arg = cb_arg,
 		.debugnvp = debugnvp,
 	};
+	/* No relay for a dry run: see zfs_send_resume_impl(). */
+	if (flags->dryrun)
+		return (zfs_send_cb(outfd, &arg));
 	return (lzc_send_wrapper(zfs_send_cb, outfd, &arg));
 }
 
@@ -2876,6 +2898,9 @@ zfs_send_one(zfs_handle_t *zhp, const char *from, int fd, sendflags_t *flags,
 		.flags = flags,
 		.redactbook = redactbook,
 	};
+	/* No relay for a dry run: see zfs_send_resume_impl(). */
+	if (flags->dryrun)
+		return (zfs_send_one_cb(fd, &zso));
 	return (lzc_send_wrapper(zfs_send_one_cb, fd, &zso));
 }
 
@@ -3553,6 +3578,39 @@ error:
 	return (err);
 }
 
+/*
+ * Set the received properties of a snapshot.  As before, a property that
+ * cannot be set does not fail the receive; failing to set any of them,
+ * e.g. because the pool was exported, does.
+ */
+static int
+recv_set_snapprops(libzfs_handle_t *hdl, const char *snapname,
+    nvlist_t *props)
+{
+	zfs_cmd_t zc = {"\0"};
+	nvlist_t *errors = NULL;
+	int ret = 0;
+
+	(void) strlcpy(zc.zc_name, snapname, sizeof (zc.zc_name));
+	zc.zc_cookie = B_TRUE; /* received */
+	zcmd_write_src_nvlist(hdl, &zc, props);
+	zcmd_alloc_dst_nvlist(hdl, &zc, 0);
+	if (zfs_ioctl(hdl, ZFS_IOC_SET_PROP, &zc) != 0) {
+		int ioc_errno = errno;
+
+		if (!zc.zc_nvlist_dst_filled ||
+		    (zcmd_read_dst_nvlist(hdl, &zc, &errors) == 0 &&
+		    nvlist_empty(errors))) {
+			(void) zfs_standard_error_fmt(hdl, ioc_errno,
+			    "cannot receive properties on %s", snapname);
+			ret = -1;
+		}
+		nvlist_free(errors);
+	}
+	zcmd_free_nvlists(&zc);
+	return (ret);
+}
+
 static int
 recv_incremental_replication(libzfs_handle_t *hdl, const char *tofs,
     recvflags_t *flags, nvlist_t *stream_nv, avl_tree_t *stream_avl,
@@ -3566,6 +3624,7 @@ recv_incremental_replication(libzfs_handle_t *hdl, const char *tofs,
 	char guidname[32];
 	int error;
 	boolean_t needagain, progress, recursive;
+	boolean_t propfail = B_FALSE;
 	const char *s1, *s2;
 
 	if (flags->dryrun)
@@ -3584,8 +3643,10 @@ again:
 	if ((error = gather_nvlist(hdl, tofs, fromsnap, NULL,
 	    recursive, B_TRUE, B_FALSE, recursive, B_FALSE, B_FALSE, B_FALSE,
 	    B_FALSE, B_TRUE, B_FALSE, &local_nv, &local_avl,
-	    NULL, NULL)) != 0)
+	    NULL, NULL)) != 0) {
+		fnvlist_free(deleted);
 		return (error);
+	}
 
 	/*
 	 * Process deletes and renames
@@ -3660,6 +3721,7 @@ again:
 			case -1:
 				fsavl_destroy(local_avl);
 				fnvlist_free(local_nv);
+				fnvlist_free(deleted);
 				return (-1);
 			}
 			/*
@@ -3710,15 +3772,12 @@ again:
 			if (0 == nvlist_lookup_nvlist(stream_nvfs, "snapprops",
 			    &props) && 0 == nvlist_lookup_nvlist(props,
 			    stream_snapname, &props)) {
-				zfs_cmd_t zc = {"\0"};
+				char name[ZFS_MAX_DATASET_NAME_LEN];
 
-				zc.zc_cookie = B_TRUE; /* received */
-				(void) snprintf(zc.zc_name, sizeof (zc.zc_name),
-				    "%s@%s", fsname, nvpair_name(snapelem));
-				zcmd_write_src_nvlist(hdl, &zc, props);
-				(void) zfs_ioctl(hdl,
-				    ZFS_IOC_SET_PROP, &zc);
-				zcmd_free_nvlists(&zc);
+				(void) snprintf(name, sizeof (name), "%s@%s",
+				    fsname, nvpair_name(snapelem));
+				if (recv_set_snapprops(hdl, name, props) != 0)
+					propfail = B_TRUE;
 			}
 
 			/* check for different snapname */
@@ -3861,7 +3920,7 @@ doagain:
 		goto again;
 	}
 
-	return (needagain || error != 0);
+	return (needagain || error != 0 || propfail);
 }
 
 static int
@@ -5147,13 +5206,8 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 	}
 
 	if (err == 0 && snapprops_nvlist) {
-		zfs_cmd_t zc = {"\0"};
-
-		(void) strlcpy(zc.zc_name, destsnap, sizeof (zc.zc_name));
-		zc.zc_cookie = B_TRUE; /* received */
-		zcmd_write_src_nvlist(hdl, &zc, snapprops_nvlist);
-		(void) zfs_ioctl(hdl, ZFS_IOC_SET_PROP, &zc);
-		zcmd_free_nvlists(&zc);
+		if (recv_set_snapprops(hdl, destsnap, snapprops_nvlist) != 0)
+			err = -1;
 	}
 	if (err == 0 && snapholds_nvlist) {
 		nvpair_t *pair;
@@ -5169,6 +5223,7 @@ zfs_receive_one(libzfs_handle_t *hdl, int infd, const char *tosnap,
 		(void) lzc_hold(holds, cleanup_fd, &errors);
 		fnvlist_free(snapholds_nvlist);
 		fnvlist_free(holds);
+		fnvlist_free(errors);
 	}
 
 	if (err && (ioctl_errno == ENOENT || ioctl_errno == EEXIST)) {

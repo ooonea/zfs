@@ -24,9 +24,13 @@
 #include <sys/dsl_dataset.h>
 #include <sys/dsl_dir.h>
 #include <sys/dsl_prop.h>
+#if defined(__linux__) && defined(_KERNEL)
+#include <sys/zone.h>
+#endif
 #include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
+#include <sys/zinject.h>
 #include <sys/fs/zfs.h>
 
 #include "zfs_prop.h"
@@ -77,7 +81,7 @@ int
 dsl_prop_get_dd(dsl_dir_t *dd, const char *propname,
     int intsz, int numints, void *buf, char *setpoint, boolean_t snapshot)
 {
-	int err;
+	int err = 0;
 	dsl_dir_t *target = dd;
 	objset_t *mos = dd->dd_pool->dp_meta_objset;
 	zfs_prop_t prop;
@@ -349,6 +353,30 @@ dsl_prop_get(const char *dsname, const char *propname,
 	dmu_objset_rele(os, FTAG);
 	return (error);
 }
+
+boolean_t
+dsl_prop_setpoint_is_direct(const char *dsname, const char *setpoint)
+{
+	return (strcmp(dsname, setpoint) == 0 ||
+	    strcmp(setpoint, ZPROP_SOURCE_VAL_RECVD) == 0);
+}
+
+#if defined(__linux__) && defined(_KERNEL)
+static void
+dsl_prop_sync_zoned_uid(dsl_dataset_t *ds, uint64_t zoned_uid,
+    const char *setpoint)
+{
+	char dsname[ZFS_MAX_DATASET_NAME_LEN];
+
+	ASSERT(!ds->ds_is_snapshot);
+
+	dsl_dataset_name(ds, dsname);
+	if (dsl_prop_setpoint_is_direct(dsname, setpoint))
+		zone_dataset_set_uid(dsname, zoned_uid);
+	else
+		zone_dataset_unset_uid(dsname);
+}
+#endif
 
 /*
  * Get the current property value.  It may have changed by the time this
@@ -847,7 +875,19 @@ dsl_prop_set_sync_impl(dsl_dataset_t *ds, const char *propname,
 	}
 
 	if (isint) {
-		VERIFY0(dsl_prop_get_int_ds(ds, propname, &intval));
+#if defined(__linux__) && defined(_KERNEL)
+		if (!ds->ds_is_snapshot &&
+		    zfs_name_to_prop(propname) == ZFS_PROP_ZONED_UID) {
+			char setpoint[ZFS_MAX_DATASET_NAME_LEN];
+
+			VERIFY0(dsl_prop_get_ds(ds, propname, 8, 1, &intval,
+			    setpoint));
+			dsl_prop_sync_zoned_uid(ds, intval, setpoint);
+		} else
+#endif
+		{
+			VERIFY0(dsl_prop_get_int_ds(ds, propname, &intval));
+		}
 
 		if (ds->ds_is_snapshot) {
 			dsl_prop_cb_record_t *cbr;
@@ -1258,7 +1298,13 @@ dsl_prop_set_hasrecvd_impl(const char *dsname, zprop_source_t source)
 	spa_t *spa;
 	int error = 0;
 
-	VERIFY0(spa_open(dsname, &spa, FTAG));
+	/*
+	 * zfs_ioc_set_prop() holds no reference on the pool, so it can have
+	 * been exported or destroyed.
+	 */
+	error = spa_open(dsname, &spa, FTAG);
+	if (error != 0)
+		return (error);
 	version = spa_version(spa);
 	spa_close(spa, FTAG);
 
@@ -1271,19 +1317,31 @@ dsl_prop_set_hasrecvd_impl(const char *dsname, zprop_source_t source)
  * Call after successfully receiving properties to ensure that only the first
  * receive on or after SPA_VERSION_RECVD_PROPS blows away local properties.
  */
+/*
+ * Injection point for tests, on entry to dsl_prop_set_hasrecvd() and
+ * dsl_prop_unset_hasrecvd(): "zinject -n dsl_prop:hasrecvd" can delay or
+ * pause the caller here.  An error has no effect.  The caller holds no
+ * reference on the pool, so there is no spa_t to pass; handlers are
+ * matched by the pool part of the dataset's name, and the pool can be
+ * exported while the caller is paused.  The point logs the dataset's
+ * name, so that a test can tell which dataset the caller is paused on.
+ */
 int
 dsl_prop_set_hasrecvd(const char *dsname)
 {
 	int error = 0;
+
+	(void) ZINJECT_POINT_NAME(dsname, "dsl_prop:hasrecvd", NULL);
 	if (!dsl_prop_get_hasrecvd(dsname))
 		error = dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_LOCAL);
 	return (error);
 }
 
-void
+int
 dsl_prop_unset_hasrecvd(const char *dsname)
 {
-	VERIFY0(dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_NONE));
+	(void) ZINJECT_POINT_NAME(dsname, "dsl_prop:hasrecvd", NULL);
+	return (dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_NONE));
 }
 
 int

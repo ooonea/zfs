@@ -33,7 +33,7 @@
 
 /* zpl_inode.c */
 extern void zpl_vap_init(vattr_t *vap, struct inode *dir,
-    umode_t mode, cred_t *cr, zidmap_t *idmap);
+    umode_t mode, cred_t *cr, const zidmap_t *idmap);
 
 extern const struct inode_operations zpl_inode_operations;
 extern const struct inode_operations zpl_dir_inode_operations;
@@ -51,6 +51,10 @@ extern void zpl_prune_sb(uint64_t nr_to_scan, void *arg);
 extern const struct super_operations zpl_super_operations;
 extern const struct dentry_operations zpl_dentry_operations;
 extern const struct export_operations zpl_export_operations;
+#if defined(HAVE_QUOTACTL_OPS) && defined(CONFIG_QUOTA)
+struct quotactl_ops;
+extern const struct quotactl_ops zpl_quotactl_operations;
+#endif
 extern struct file_system_type zpl_fs_type;
 
 /* zpl_xattr.c */
@@ -58,20 +62,43 @@ extern ssize_t zpl_xattr_list(struct dentry *dentry, char *buf, size_t size);
 extern int zpl_xattr_security_init(struct inode *ip, struct inode *dip,
     const struct qstr *qstr);
 
+typedef struct zpl_acl_init {
+	struct posix_acl *default_acl;
+	struct posix_acl *access_acl;
+	boolean_t after_create;
+} zpl_acl_init_t;
+
 #if defined(CONFIG_FS_POSIX_ACL)
-extern int zpl_set_posix_acl(struct inode *ip, struct posix_acl *acl, int type);
+extern int zpl_set_posix_acl(struct inode *ip, struct posix_acl *acl, int type,
+    const zidmap_t *idmap);
 extern struct posix_acl *zpl_get_posix_acl(struct inode *ip, int type);
-extern int zpl_init_acl(struct inode *ip, struct inode *dir);
-extern int zpl_chmod_acl(struct inode *ip);
+extern int zpl_prepare_acl(struct inode *dir, umode_t *mode,
+    zpl_acl_init_t *acl);
+extern int zpl_apply_acl(struct inode *ip, struct inode *dir,
+    const zpl_acl_init_t *acl, const zidmap_t *idmap);
+extern void zpl_release_acl(zpl_acl_init_t *acl);
+extern int zpl_chmod_acl(struct inode *ip, const zidmap_t *idmap);
 #else
 static inline int
-zpl_init_acl(struct inode *ip, struct inode *dir)
+zpl_prepare_acl(struct inode *dir, umode_t *mode, zpl_acl_init_t *acl)
 {
 	return (0);
 }
 
 static inline int
-zpl_chmod_acl(struct inode *ip)
+zpl_apply_acl(struct inode *ip, struct inode *dir, const zpl_acl_init_t *acl,
+    const zidmap_t *idmap)
+{
+	return (0);
+}
+
+static inline void
+zpl_release_acl(zpl_acl_init_t *acl)
+{
+}
+
+static inline int
+zpl_chmod_acl(struct inode *ip, const zidmap_t *idmap)
 {
 	return (0);
 }

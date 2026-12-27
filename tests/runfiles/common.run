@@ -38,7 +38,8 @@ tests = ['alloc_class_001_pos', 'alloc_class_002_neg', 'alloc_class_003_pos',
     'alloc_class_007_pos', 'alloc_class_008_pos', 'alloc_class_009_pos',
     'alloc_class_010_pos', 'alloc_class_011_neg', 'alloc_class_012_pos',
     'alloc_class_013_pos', 'alloc_class_014_pos', 'alloc_class_015_neg',
-    'alloc_class_016_pos', 'alloc_class_017_pos', 'alloc_class_018_pos']
+    'alloc_class_016_pos', 'alloc_class_017_pos', 'alloc_class_018_pos',
+    'alloc_class_019_pos', 'alloc_class_020_pos']
 tags = ['functional', 'alloc_class']
 
 [tests/functional/anyraid]
@@ -46,8 +47,13 @@ tests = [ 'anyraid_clean_mirror_001_pos', 'anyraid_clean_mirror_002_pos',
     'anyraid_clean_mirror_003_pos', 'anyraid_clean_mirror_004_pos',
     'anyraid_tile_layout', 'anyraid_checkpoint', 'anyraid_import_ashift',
     'anyraid_faildisk_write_replace_resilver',
+    'anyraid_import_bad_map', 'anyraid_import_small_child',
+    'anyraid_missing_write_import',
+    'anyraid_offline_write_enospc',
     'anyraid_offline_write_online_resilver',
-    'anyraid_special_vdev_001_pos', 'anyraid_special_vdev_002_pos']
+    'anyraid_special_vdev_001_pos', 'anyraid_special_vdev_002_pos',
+    'anyraid_tile_size_rounding', 'anyraid_tile_capacity_max',
+    'anyraid_zdb_map']
 tags = ['functional', 'anyraid']
 
 [tests/functional/append]
@@ -96,7 +102,9 @@ tests = ['block_cloning_clone_mmap_cached',
     'block_cloning_lwb_buffer_overflow', 'block_cloning_clone_mmap_write',
     'block_cloning_rlimit_fsize', 'block_cloning_large_offset',
     'block_cloning_after_device_removal',
-    'block_cloning_after_trunc', 'block_cloning_resilver_free']
+    'block_cloning_after_trunc', 'block_cloning_resilver_free',
+    'block_cloning_avail_during_sync', 'block_cloning_free_while_syncing',
+    'block_cloning_clone_free_paths']
 tags = ['functional', 'block_cloning']
 
 [tests/functional/bootfs]
@@ -159,6 +167,10 @@ tests = ['tst.destroy_fs', 'tst.destroy_snap',
     ]
 tags = ['functional', 'channel_program', 'synctask_core']
 
+[tests/functional/chattr]
+tests = ['chattr_003_neg', 'chattr_004_neg']
+tags = ['functional', 'chattr']
+
 [tests/functional/checksum]
 tests = ['run_edonr_test', 'run_sha2_test', 'run_skein_test', 'run_blake3_test',
     'filetest_001_pos', 'filetest_002_pos']
@@ -170,11 +182,14 @@ tests = [ 'clean_mirror_001_pos', 'clean_mirror_002_pos',
 tags = ['functional', 'clean_mirror']
 
 [tests/functional/cli_root/json]
-tests = ['json_sanity']
+tests = ['json_int_values', 'json_sanity']
 tags = ['functional', 'cli_root', 'json']
 
 [tests/functional/cli_root/zinject]
-tests = ['zinject_args', 'zinject_counts', 'zinject_probe']
+tests = ['zinject_args', 'zinject_counts', 'zinject_point_delay',
+    'zinject_point_export', 'zinject_point_list', 'zinject_point_pause',
+    'zinject_point_reflow', 'zinject_point_stop',
+    'zinject_probe', 'zinject_wait']
 pre =
 post =
 tags = ['functional', 'cli_root', 'zinject']
@@ -189,7 +204,7 @@ tests = ['zdb_002_pos', 'zdb_003_pos', 'zdb_004_pos', 'zdb_005_pos',
     'zdb_object_range_pos', 'zdb_objset_id', 'zdb_decompress_zstd',
     'zdb_recover', 'zdb_recover_2', 'zdb_simulated_ddt_errors', 'zdb_backup',
     'zdb_tunables',
-    'zdb_il_saxattr']
+    'zdb_il_saxattr', 'zdb_meta_dnode_damaged']
 pre =
 post =
 tags = ['functional', 'cli_root', 'zdb']
@@ -229,8 +244,9 @@ tests = ['zfs_create_001_pos', 'zfs_create_002_pos', 'zfs_create_003_pos',
     'zfs_create_007_pos', 'zfs_create_008_neg', 'zfs_create_009_neg',
     'zfs_create_010_neg', 'zfs_create_011_pos', 'zfs_create_012_pos',
     'zfs_create_013_pos', 'zfs_create_014_pos', 'zfs_create_015_pos',
-    'zfs_create_encrypted', 'zfs_create_crypt_combos', 'zfs_create_dryrun',
-    'zfs_create_nomount', 'zfs_create_refreserv', 'zfs_create_verbose']
+    'zfs_create_encrypted', 'zfs_create_crypt_ccm_blksz',
+    'zfs_create_crypt_combos', 'zfs_create_dryrun', 'zfs_create_nomount',
+    'zfs_create_refreserv', 'zfs_create_verbose']
 tags = ['functional', 'cli_root', 'zfs_create']
 
 [tests/functional/cli_root/zpool_prefetch]
@@ -245,8 +261,10 @@ tests = ['zfs_clone_livelist_condense_and_disable',
     'zfs_destroy_007_neg', 'zfs_destroy_008_pos', 'zfs_destroy_009_pos',
     'zfs_destroy_010_pos', 'zfs_destroy_011_pos', 'zfs_destroy_012_pos',
     'zfs_destroy_013_neg', 'zfs_destroy_014_pos', 'zfs_destroy_015_pos',
-    'zfs_destroy_016_pos', 'zfs_destroy_clone_livelist',
-    'zfs_destroy_dev_removal', 'zfs_destroy_dev_removal_condense']
+    'zfs_destroy_016_pos', 'zfs_destroy_batch_errlist',
+    'zfs_destroy_batch_txg', 'zfs_destroy_clone_livelist',
+    'zfs_destroy_clone_livelist_enospc', 'zfs_destroy_dev_removal',
+    'zfs_destroy_dev_removal_condense']
 tags = ['functional', 'cli_root', 'zfs_destroy']
 
 [tests/functional/cli_root/zfs_diff]
@@ -317,7 +335,7 @@ tests = ['zfs_receive_001_pos', 'zfs_receive_002_pos', 'zfs_receive_003_pos',
     'zfs_receive_new_props',
     'zfs_receive-x_props_alternation',
     'zfs_receive_-wR-encrypted-mix', 'zfs_receive_corrective',
-    'zfs_receive_promote_outside',
+    'zfs_receive_export_race', 'zfs_receive_promote_outside',
     'zfs_receive_compressed_corrective', 'zfs_receive_large_block_corrective',
     'zfs_receive_zstd_corrective']
 tags = ['functional', 'cli_root', 'zfs_receive']
@@ -351,8 +369,9 @@ tags = ['functional', 'cli_root', 'zfs_rollback']
 [tests/functional/cli_root/zfs_send]
 tests = ['zfs_send_001_pos', 'zfs_send_002_pos', 'zfs_send_003_pos',
     'zfs_send_004_neg', 'zfs_send_005_pos', 'zfs_send_006_pos',
-    'zfs_send_007_pos', 'zfs_send_encrypted', 'zfs_send_encrypted_unloaded',
-    'zfs_send_raw', 'zfs_send_sparse', 'zfs_send-b', 'zfs_send_skip_missing']
+    'zfs_send_007_pos', 'zfs_send_clone_estimate', 'zfs_send_encrypted',
+    'zfs_send_encrypted_unloaded', 'zfs_send_raw', 'zfs_send_sparse',
+    'zfs_send-b', 'zfs_send_skip_missing']
 tags = ['functional', 'cli_root', 'zfs_send']
 
 [tests/functional/cli_root/zfs_set]
@@ -475,7 +494,7 @@ post =
 tags = ['functional', 'cli_root', 'zpool_destroy']
 
 [tests/functional/cli_root/zpool_detach]
-tests = ['zpool_detach_001_neg']
+tests = ['zpool_detach_001_neg', 'zpool_detach_spare_throttle']
 tags = ['functional', 'cli_root', 'zpool_detach']
 
 [tests/functional/cli_root/zpool_events]
@@ -527,9 +546,9 @@ tests = ['zpool_import_001_pos', 'zpool_import_002_pos',
     'import_cachefile_shared_device',
     'import_deadlist_damaged',
     'import_devices_missing', 'import_log_missing',
-    'import_paths_changed',
+    'import_misplaced_label', 'import_paths_changed',
     'import_relax_metadata_damaged',
-    'import_rewind_config_changed',
+    'import_rewind_brt_retry', 'import_rewind_config_changed',
     'import_rewind_device_replaced',
     'import_rewind_dryrun_no_writes',
     'import_rewind_zil_claim',
@@ -553,11 +572,13 @@ tags = ['functional', 'cli_root', 'zpool_labelclear']
 [tests/functional/cli_root/zpool_initialize]
 tests = ['zpool_initialize_attach_detach_add_remove',
     'zpool_initialize_anyraid_attach',
+    'zpool_initialize_chunk_size',
     'zpool_initialize_fault_export_import_online',
     'zpool_initialize_import_export',
     'zpool_initialize_multiple_pools',
     'zpool_initialize_offline_export_import_online',
     'zpool_initialize_online_offline',
+    'zpool_initialize_resume_offset',
     'zpool_initialize_split',
     'zpool_initialize_start_and_cancel_neg',
     'zpool_initialize_start_and_cancel_pos',
@@ -593,7 +614,8 @@ tags = ['functional', 'cli_root', 'zpool_replace']
 
 [tests/functional/cli_root/zpool_resilver]
 tests = ['zpool_resilver_bad_args', 'zpool_resilver_restart',
-    'zpool_resilver_concurrent']
+    'zpool_resilver_concurrent', 'zpool_resilver_failing_writes',
+    'zpool_resilver_write_errors']
 tags = ['functional', 'cli_root', 'zpool_resilver']
 
 [tests/functional/cli_root/zpool_scrub]
@@ -601,7 +623,9 @@ tests = ['zpool_scrub_001_neg', 'zpool_scrub_002_pos', 'zpool_scrub_003_pos',
     'zpool_scrub_004_pos', 'zpool_scrub_005_pos',
     'zpool_scrub_encrypted_unloaded', 'zpool_scrub_print_repairing',
     'zpool_scrub_offline_device', 'zpool_scrub_multiple_copies',
-    'zpool_scrub_multiple_pools',
+    'zpool_scrub_multiple_pools', 'zpool_scrub_replace_same_txg',
+    'zpool_scrub_write_error_same_txg', 'zpool_scrub_resilver_defer_disabled',
+    'zpool_scrub_skipped',
     'zpool_error_scrub_001_pos', 'zpool_error_scrub_002_pos',
     'zpool_error_scrub_003_pos', 'zpool_error_scrub_004_pos',
     'zpool_scrub_date_range_001', 'zpool_scrub_date_range_002',
@@ -620,7 +644,7 @@ tags = ['functional', 'cli_root', 'zpool_set']
 tests = ['zpool_split_cliargs', 'zpool_split_devices',
     'zpool_split_encryption', 'zpool_split_props', 'zpool_split_vdevs',
     'zpool_split_resilver', 'zpool_split_indirect',
-    'zpool_split_dryrun_output']
+    'zpool_split_log_spacemap', 'zpool_split_dryrun_output']
 tags = ['functional', 'cli_root', 'zpool_split']
 
 [tests/functional/cli_root/zpool_status]
@@ -640,9 +664,11 @@ tags = ['functional', 'cli_root', 'zpool_sync']
 [tests/functional/cli_root/zpool_trim]
 tests = ['zpool_trim_attach_detach_add_remove',
     'zpool_trim_fault_export_import_online', 'zpool_trim_import_export',
+    'zpool_trim_last_offset',
     'zpool_trim_multiple', 'zpool_trim_multiple_pools', 'zpool_trim_neg',
-    'zpool_trim_offline_export_import_online', 'zpool_trim_online_offline',
-    'zpool_trim_partial', 'zpool_trim_rate', 'zpool_trim_rate_neg',
+    'zpool_trim_offline_export_import_online', 'zpool_trim_online_detach',
+    'zpool_trim_online_offline', 'zpool_trim_partial',
+    'zpool_trim_rate', 'zpool_trim_rate_neg',
     'zpool_trim_secure', 'zpool_trim_split', 'zpool_trim_start_and_cancel_neg',
     'zpool_trim_start_and_cancel_pos', 'zpool_trim_suspend_resume',
     'zpool_trim_unsupported_vdevs', 'zpool_trim_verify_checksums',
@@ -708,7 +734,7 @@ user =
 tags = ['functional', 'cli_user', 'zpool_iostat']
 
 [tests/functional/cli_user/zpool_list]
-tests = ['zpool_list_001_pos', 'zpool_list_002_neg']
+tests = ['zpool_list_001_pos', 'zpool_list_002_neg', 'zpool_list_003_pos']
 user =
 tags = ['functional', 'cli_user', 'zpool_list']
 
@@ -722,7 +748,8 @@ tags = ['functional', 'cli_user', 'zpool_status']
 tests = ['compress_001_pos', 'compress_002_pos', 'compress_003_pos',
     'compress_004_pos',
     'l2arc_compressed_arc', 'l2arc_compressed_arc_disabled',
-    'l2arc_encrypted', 'l2arc_encrypted_no_compressed_arc']
+    'l2arc_encrypted', 'l2arc_encrypted_no_compressed_arc',
+    'l2arc_encrypted_recompress']
 tags = ['functional', 'compression']
 
 [tests/functional/cp_files]
@@ -732,6 +759,14 @@ tags = ['functional', 'cp_files']
 [tests/functional/zap_shrink]
 tests = ['zap_shrink_001_pos', 'zap_shrink_002_pos']
 tags = ['functional', 'zap_shrink']
+
+[tests/functional/zap]
+tests = ['zap_micro_tiny_promote_001', 'zap_micro_fat_promote_002',
+    'zap_tiny_chunk_upgrade_003', 'zap_tiny_fat_004',
+    'zap_tiny_add_remove_005', 'zap_tiny_update_006',
+    'zap_tiny_remount_007', 'zap_tiny_feature_008',
+    'zap_tiny_feature_009']
+tags = ['functional', 'zap']
 
 [tests/functional/crtime]
 tests = ['crtime_001_pos' ]
@@ -754,8 +789,8 @@ post =
 tags = ['functional', 'deadman']
 
 [tests/functional/dedup]
-tests = ['dedup_bclone', 'dedup_bclone_pruned', 'dedup_fdt_create',
-    'dedup_fdt_import',
+tests = ['dedup_bclone', 'dedup_bclone_pruned', 'dedup_ddt_read_error',
+    'dedup_fdt_create', 'dedup_fdt_import',
     'dedup_fdt_pacing', 'dedup_legacy_create', 'dedup_legacy_import',
     'dedup_legacy_fdt_upgrade', 'dedup_legacy_fdt_mixed',
     'dedup_legacy_repair', 'dedup_quota',
@@ -781,8 +816,9 @@ tags = ['functional', 'delegate']
 tests = ['dio_aligned_block', 'dio_async_always', 'dio_async_fio_ioengines',
     'dio_compression', 'dio_dedup', 'dio_encryption', 'dio_grow_block',
     'dio_max_recordsize', 'dio_mixed', 'dio_mmap', 'dio_nopwrite',
-    'dio_overwrites', 'dio_property', 'dio_random', 'dio_read_verify',
-    'dio_recordsize', 'dio_unaligned_block', 'dio_unaligned_filesize']
+    'dio_nopwrite_freed', 'dio_overwrites', 'dio_property', 'dio_random',
+    'dio_read_verify', 'dio_recordsize', 'dio_unaligned_block',
+    'dio_unaligned_filesize']
 tags = ['functional', 'direct']
 
 [tests/functional/exec]
@@ -807,20 +843,28 @@ tags = ['functional', 'failmode']
 tests = ['fallocate_punch-hole']
 tags = ['functional', 'fallocate']
 
+[tests/functional/fault]
+tests = ['suspend_resume_reexecute']
+pre =
+post =
+tags = ['functional', 'fault']
+
 [tests/functional/features/async_destroy]
 tests = ['async_destroy_001_pos']
 tags = ['functional', 'features', 'async_destroy']
 
 [tests/functional/features/large_dnode]
-tests = ['large_dnode_001_pos', 'large_dnode_003_pos', 'large_dnode_004_neg',
-    'large_dnode_005_pos', 'large_dnode_007_neg', 'large_dnode_009_pos']
+tests = ['large_dnode_001_pos', 'large_dnode_002_pos', 'large_dnode_003_pos',
+    'large_dnode_004_neg', 'large_dnode_005_pos', 'large_dnode_007_neg',
+    'large_dnode_009_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/gang_blocks]
 tests = ['gang_blocks_001_pos', 'gang_blocks_redundant',
     'gang_blocks_ddt_copies', 'gang_blocks_dyn_header_pos',
     'gang_blocks_dyn_header_neg', 'gang_blocks_dyn_header_import',
-    'gang_blocks_dyn_multi', 'gang_blocks_special_fallback',
+    'gang_blocks_dyn_multi', 'gang_blocks_min_alloc',
+    'gang_blocks_special_fallback',
     'gang_blocks_scrub_copies',
     'gang_blocks_degraded_vdev']
 tags = ['functional', 'gang_blocks']
@@ -972,7 +1016,8 @@ tests = ['raidz_001_neg', 'raidz_002_pos', 'raidz_dedup_overrun',
     'raidz_expand_004_pos', 'raidz_expand_005_pos', 'raidz_expand_006_neg',
     'raidz_expand_007_neg', 'raidz_expand_008_pos', 'raidz_expand_009_neg',
     'raidz_expand_010_pos', 'raidz_expand_011_pos', 'raidz_expand_012_neg',
-    'raidz_expand_boundary_repair',
+    'raidz_expand_013_pos',
+    'raidz_expand_bad_copy', 'raidz_expand_boundary_repair',
     'raidz_expand_rewrite', 'raidz_expand_scrub_repair',
     'raidz_zinject']
 tags = ['functional', 'raidz']
@@ -984,7 +1029,10 @@ tests = ['redundancy_draid', 'redundancy_draid1', 'redundancy_draid2',
     'redundancy_draid_damaged2', 'redundancy_draid_degraded1',
     'redundancy_draid_degraded2',
     'redundancy_draid_spare1', 'redundancy_draid_spare2',
-    'redundancy_draid_spare3', 'redundancy_draid_spare4', 'redundancy_mirror',
+    'redundancy_draid_spare3', 'redundancy_draid_spare4',
+    'redundancy_draid_spare5', 'redundancy_mirror',
+    'redundancy_draid_spare_retry', 'redundancy_draid_spare_resilver',
+    'redundancy_draid_spare_stale',
     'redundancy_raidz', 'redundancy_raidz1', 'redundancy_raidz2',
     'redundancy_raidz3', 'redundancy_stripe']
 tags = ['functional', 'redundancy']
@@ -1005,7 +1053,8 @@ tags = ['functional', 'refreserv']
 [tests/functional/removal]
 pre =
 tests = ['removal_all_vdev', 'removal_cancel', 'removal_check_space',
-    'removal_condense_export', 'removal_indirect_class',
+    'removal_condense_export', 'removal_gaps_unallocated',
+    'removal_indirect_class',
     'removal_indirect_mapping_size', 'removal_multiple_indirection',
     'removal_nopwrite', 'removal_remap_deadlists',
     'removal_resume_export', 'removal_sanity', 'removal_with_add',
@@ -1015,11 +1064,14 @@ tests = ['removal_all_vdev', 'removal_cancel', 'removal_check_space',
     'removal_with_remove', 'removal_with_scrub', 'removal_with_send',
     'removal_with_send_recv', 'removal_with_snapshot',
     'removal_with_write', 'removal_with_zdb', 'removal_with_zil',
+    'removal_with_zpool_split',
     'remove_expanded',
     'remove_mirror', 'remove_mirror_sanity', 'remove_raidz',
     'remove_indirect', 'remove_attach_mirror', 'removal_reservation',
     'removal_with_hole', 'removal_with_missing_log',
-    'removal_with_resilver']
+    'removal_with_resilver', 'removal_scrub_after_replace',
+    'removal_spare_damage', 'removal_split_resilver',
+    'removal_with_rebuild', 'removal_with_split_damage']
 tags = ['functional', 'removal']
 
 [tests/functional/rename_dirs]
@@ -1031,9 +1083,9 @@ tests = ['attach_import', 'attach_multiple', 'attach_rebuild',
     'attach_resilver', 'attach_resilver_sit_out', 'detach',
     'rebuild_disabled_feature', 'rebuild_draid_speculative',
     'rebuild_multiple', 'rebuild_online_leaf', 'rebuild_raidz',
-    'replace_import', 'replace_rebuild', 'replace_resilver',
-    'replace_resilver_sit_out', 'resilver_restart_001',
-    'resilver_restart_002', 'scrub_cancel']
+    'rebuild_reopen', 'replace_import', 'replace_rebuild', 'replace_resilver',
+    'replace_resilver_sit_out', 'resilver_restart_001', 'resilver_restart_002',
+    'scrub_cancel']
 tags = ['functional', 'replacement']
 
 [tests/functional/reservation]
@@ -1063,7 +1115,7 @@ tests = ['recv_dedup', 'recv_dedup_encrypted_zvol',
     'rsend_030_pos', 'rsend_031_pos', 'rsend-exclude_001_pos',
     'rsend-exclude_002_pos', 'recv_validate_001_neg',
     'recv_embedded_blksz_neg', 'recv_embedded_compress_neg',
-    'recv_embedded_uncompressed_neg',
+    'recv_embedded_uncompressed_neg', 'recv_write_compress_neg',
     'send-c_verify_ratio',
     'send-c_verify_contents', 'send-c_props', 'send-c_incremental',
     'send-c_volume',
@@ -1090,7 +1142,8 @@ tests = ['recv_dedup', 'recv_dedup_encrypted_zvol',
     'send_large_blocks_reverse',
     'send_large_microzap_incremental', 'send_large_microzap_transitive',
     'send_doall', 'send_raw_spill_block', 'send_raw_ashift',
-    'send_raw_large_blocks', 'send_raw_inherited_key', 'send_leak_keymaps']
+    'send_raw_large_blocks', 'send_raw_inherited_key', 'send_leak_keymaps',
+    'send_recv_blksz', 'send_dryrun_redirect']
 tags = ['functional', 'rsend']
 
 [tests/functional/scrub_mirror]
@@ -1113,11 +1166,13 @@ tests = ['slog_001_pos', 'slog_002_pos', 'slog_003_pos', 'slog_004_pos',
     'slog_009_neg', 'slog_010_neg', 'slog_011_neg', 'slog_012_neg',
     'slog_013_pos', 'slog_014_pos', 'slog_015_neg', 'slog_replay_fs_001',
     'slog_replay_fs_002', 'slog_replay_fs_split_truncate',
-    'slog_replay_fs_split_write', 'slog_replay_indirect_eof',
-    'slog_replay_indirect_order', 'slog_replay_lwb_error',
-    'slog_replay_volume', 'slog_replay_volume_split_boundary',
+    'slog_replay_fs_split_write', 'slog_replay_fs_times',
+    'slog_replay_fs_xattr_dir', 'slog_replay_fs_xattr_dir_replace',
+    'slog_replay_indirect_eof', 'slog_replay_indirect_order',
+    'slog_replay_lwb_error', 'slog_replay_volume',
+    'slog_replay_volume_split_boundary',
     'slog_replay_volume_split_write', 'slog_016_pos',
-    'slog_indirect_shared_error']
+    'slog_indirect_shared_error', 'slog_get_data_read_error']
 tags = ['functional', 'slog']
 
 [tests/functional/snapdir]
@@ -1144,7 +1199,7 @@ tests = ['sparse_001_pos']
 tags = ['functional', 'sparse']
 
 [tests/functional/stat]
-tests = ['stat_001_pos', 'statx_dioalign']
+tests = ['stat_001_pos', 'statx_dioalign', 'statx_dioreadalign']
 tags = ['functional', 'stat']
 
 [tests/functional/suid]
@@ -1153,18 +1208,21 @@ tests = ['suid_write_to_suid', 'suid_write_to_sgid', 'suid_write_to_suid_sgid',
 tags = ['functional', 'suid']
 
 [tests/functional/test_runner]
-tests = ['test_runner_report', 'test_runner_rerun', 'test_runner_selection']
+tests = ['test_runner_by_name', 'test_runner_report', 'test_runner_rerun',
+    'test_runner_selection', 'test_runner_timeout']
 pre =
 post =
 tags = ['functional', 'test_runner']
 
 [tests/functional/trim]
-tests = ['autotrim_integrity', 'autotrim_config', 'autotrim_trim_integrity',
-    'trim_integrity', 'trim_config', 'trim_l2arc']
+tests = ['autotrim_integrity', 'autotrim_config', 'autotrim_off_exit',
+    'autotrim_trim_integrity', 'trim_align', 'trim_integrity', 'trim_config',
+    'trim_l2arc']
 tags = ['functional', 'trim']
 
 [tests/functional/truncate]
-tests = ['truncate_001_pos', 'truncate_002_pos', 'truncate_timestamps']
+tests = ['truncate_001_pos', 'truncate_002_pos', 'truncate_sparse_chunks',
+    'truncate_timestamps']
 tags = ['functional', 'truncate']
 
 [tests/functional/uncached]
@@ -1192,7 +1250,7 @@ tests = [
     'userquota_004_pos', 'userquota_005_neg', 'userquota_006_pos',
     'userquota_007_pos', 'userquota_008_pos', 'userquota_009_pos',
     'userquota_010_pos', 'userquota_011_pos', 'userquota_012_neg',
-    'userquota_014_neg',
+    'userquota_014_neg', 'userquota_015_pos', 'userquota_015_neg',
     'groupspace_005_pos',
     'userspace_001_pos', 'userspace_002_pos', 'userspace_004_pos',
     'userspace_005_pos', 'userspace_encrypted', 'userspace_send_encrypted',
@@ -1209,7 +1267,7 @@ tags = ['functional', 'vdev_disk']
 [tests/functional/vdev_zaps]
 tests = ['vdev_zaps_001_pos', 'vdev_zaps_002_pos', 'vdev_zaps_003_pos',
     'vdev_zaps_004_pos', 'vdev_zaps_005_pos', 'vdev_zaps_006_pos',
-    'vdev_zaps_007_pos', 'vdev_zaps_008_pos']
+    'vdev_zaps_007_pos', 'vdev_zaps_008_pos', 'vdev_zaps_009_pos']
 tags = ['functional', 'vdev_zaps']
 
 [tests/functional/write_dirs]
@@ -1236,7 +1294,9 @@ tests = ['zoned_uid_001_pos', 'zoned_uid_002_pos', 'zoned_uid_003_pos',
     'zoned_uid_023_pos', 'zoned_uid_024_neg',
     'zoned_uid_025_pos', 'zoned_uid_026_pos',
     'zoned_uid_027_pos', 'zoned_uid_028_neg',
-    'zoned_uid_029_neg', 'zoned_uid_031_pos', 'zoned_uid_035_neg']
+    'zoned_uid_029_neg', 'zoned_uid_031_pos',
+    'zoned_uid_032_neg', 'zoned_uid_033_neg', 'zoned_uid_034_pos',
+    'zoned_uid_035_neg', 'zoned_uid_036_pos']
 tags = ['functional', 'zoned_uid']
 
 [tests/functional/zstream]
@@ -1267,8 +1327,8 @@ tags = ['functional', 'zvol', 'zvol_cli']
 
 [tests/functional/zvol/zvol_misc]
 tests = ['zvol_misc_002_pos', 'zvol_misc_hierarchy', 'zvol_misc_rename_inuse',
-    'zvol_misc_snapdev', 'zvol_misc_trim', 'zvol_misc_volmode',
-    'zvol_misc_volmode_race', 'zvol_misc_zil']
+    'zvol_misc_snapdev', 'zvol_misc_snapdev_held', 'zvol_misc_trim',
+    'zvol_misc_volmode', 'zvol_misc_volmode_race', 'zvol_misc_zil']
 tags = ['functional', 'zvol', 'zvol_misc']
 
 [tests/functional/zvol/zvol_stress]
@@ -1281,7 +1341,7 @@ tags = ['functional', 'zvol', 'zvol_swap']
 
 [tests/functional/libzfs]
 tests = ['many_fds', 'libzfs_input', 'libzfs_mnttab_cache',
-    'libzfs_unterminated_strings']
+    'libzfs_nvlist_unterminated', 'libzfs_unterminated_strings']
 tags = ['functional', 'libzfs']
 
 [tests/functional/log_spacemap]
@@ -1300,5 +1360,12 @@ tests = ['l2arc_arcstats_pos', 'l2arc_mfuonly_pos', 'l2arc_l2miss_pos',
 tags = ['functional', 'l2arc']
 
 [tests/functional/zpool_influxdb]
-tests = ['zpool_influxdb']
+tests = ['zpool_influxdb', 'zpool_influxdb_scan_remaining']
 tags = ['functional', 'zpool_influxdb']
+
+# Unit tests of the test suite's own helper functions.  They need no pool.
+[tests/unit/libtest]
+tests = ['destroy_pool_root', 'logapi']
+pre =
+post =
+tags = ['unit', 'libtest']

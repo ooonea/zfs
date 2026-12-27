@@ -43,6 +43,8 @@ function cleanup {
 		log_must umount /tmp/$NEWFS_DEFAULT_FS.$$
 	fi
 	log_must rm -rf /tmp/$NEWFS_DEFAULT_FS.$$
+	datasetexists $TESTPOOL/$TESTFS/zvol && \
+		destroy_dataset $TESTPOOL/$TESTFS/zvol
 }
 
 log_assert "Files from $NEWFS_DEFAULT_FS with xattrs copied to zfs retain xattr info."
@@ -77,7 +79,7 @@ else
 	if is_linux; then
 		options="-o user_xattr"
 	fi
-	log_must mount ${options:+""} \
+	log_must mount $options \
 	    $ZVOL_DEVDIR/$TESTPOOL/$TESTFS/zvol /tmp/$NEWFS_DEFAULT_FS.$$
 
 	# Create files in ext, and set some xattrs on them.

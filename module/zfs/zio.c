@@ -3003,10 +3003,23 @@ zio_reexecute(void *arg)
 
 	/*
 	 * Now that all children have been reexecuted, execute the parent.
-	 * We don't reexecute "The Godfather" I/O here as it's the
-	 * responsibility of the caller to wait on it.
+	 *
+	 * A "Godfather" I/O is never a child, so we get here with one only
+	 * at the top of a reexecution, in one of two ways:
+	 *
+	 * - zio_resume() reexecutes the pool's suspend root.  That has never
+	 *   been executed, so io_executor is NULL.  zio_resume() executes it
+	 *   with zio_wait() next, so we must not execute it here.
+	 *
+	 * - zio_done() reexecutes a Godfather because some of its children
+	 *   must be reexecuted at once.  It has been executed but has not
+	 *   completed, so io_executor is set, and its waiter will wait
+	 *   forever unless we execute it again here.
+	 *
+	 * We don't need io_lock to read io_executor: nothing else executes
+	 * or completes the Godfather until we execute it below.
 	 */
-	if (!(pio->io_flags & ZIO_FLAG_GODFATHER)) {
+	if (!(pio->io_flags & ZIO_FLAG_GODFATHER) || pio->io_executor != NULL) {
 		pio->io_queued_timestamp = gethrtime();
 		__zio_execute(pio);
 	}
@@ -3107,7 +3120,7 @@ zio_resume_wait(spa_t *spa)
  * being nearly full, it calls zio_write_gang_block() to construct the
  * block from smaller fragments.
  *
- * A gang block consists of a a gang header and up to gbh_nblkptrs(size)
+ * A gang block consists of a gang header and up to gbh_nblkptrs(size)
  * gang members. The gang header is like an indirect block: it's an array
  * of block pointers, though the header has a small tail (a zio_eck_t)
  * that stores an embedded checksum. It is allocated using only a single
@@ -4255,9 +4268,13 @@ zio_ddt_write(zio_t *zio)
 	 * pointer can't have "D" flag to be confused with pruned DDT entries.
 	 */
 	IMPLY(zio->io_bp_override, !BP_GET_DEDUP(zio->io_bp_override));
-	dde = ddt_lookup(ddt, bp, B_FALSE);
-	if (dde == NULL) {
-		/* DDT size is over its quota so no new entries */
+	if (ddt_lookup(ddt, bp, B_FALSE, &dde) != 0 ||
+	    (dde->dde_flags & DDE_FLAG_NO_ADDREF)) {
+		/*
+		 * DDT size is over its quota so no new entries (ENOENT), the
+		 * entry could not be read (any other error), or it can't take
+		 * a new reference. Write the block without dedup.
+		 */
 		ddt_exit(ddt);
 		zp->zp_dedup = B_FALSE;
 		BP_SET_DEDUP(bp, B_FALSE);
@@ -4631,15 +4648,27 @@ zio_ddt_free(zio_t *zio)
 	blkptr_t *bp = zio->io_bp;
 	ddt_t *ddt = ddt_select(spa, bp);
 	ddt_entry_t *dde = NULL;
+	boolean_t exhausted = B_FALSE;
+	int error;
 
 	ASSERT(BP_GET_DEDUP(bp));
 	ASSERT(zio->io_child_type == ZIO_CHILD_LOGICAL);
 
 	ddt_enter(ddt);
-	freedde = dde = ddt_lookup(ddt, bp, B_TRUE);
+	error = ddt_lookup(ddt, bp, B_TRUE, &dde);
+	freedde = dde;
 	if (dde) {
 		ddt_phys_variant_t v = ddt_phys_select(ddt, dde, bp);
-		if (v != DDT_PHYS_NONE)
+		if (v != DDT_PHYS_NONE &&
+		    ddt_phys_refcnt(dde->dde_phys, v) == 0)
+			/*
+			 * The entry has no reference left to release, so this
+			 * one is held elsewhere: in the BRT, if ddt_addref()
+			 * could not read the entry. Leak the block rather than
+			 * underflow the refcount.
+			 */
+			exhausted = B_TRUE;
+		else if (v != DDT_PHYS_NONE)
 			ddt_phys_decref(dde->dde_phys, v);
 		else
 			/*
@@ -4654,7 +4683,22 @@ zio_ddt_free(zio_t *zio)
 	}
 	ddt_exit(ddt);
 
-	if (dde) {
+	if (exhausted || (error != 0 && error != ENOENT)) {
+		/*
+		 * The entry has no reference left, or could not be read
+		 * (ENOENT is not that: it means the block has no entry).
+		 * We can't tell how many references the block has. Leak it
+		 * rather than free a block that may still be in use.
+		 */
+		zfs_dbgmsg("%s: DDT entry %s, leaking dedup BP "
+		    "DVA[0]=<%llu:%llx:%llx> phys_birth=%llu",
+		    spa_name(spa), exhausted ? "exhausted" : "unreadable",
+		    (u_longlong_t)DVA_GET_VDEV(&bp->blk_dva[0]),
+		    (u_longlong_t)DVA_GET_OFFSET(&bp->blk_dva[0]),
+		    (u_longlong_t)DVA_GET_ASIZE(&bp->blk_dva[0]),
+		    (u_longlong_t)BP_GET_PHYSICAL_BIRTH(bp));
+		zio->io_pipeline = ZIO_INTERLOCK_PIPELINE;
+	} else if (dde) {
 		/*
 		 * DDT entry found and the refcount has been decremented.
 		 * Stop the pipeline — there is nothing more to do right now.
@@ -6232,20 +6276,6 @@ zio_done(zio_t *zio)
 				mutex_exit(&zio->io_vd->vdev_stat_lock);
 			}
 		}
-
-		if ((zio->io_error == EIO || !(zio->io_flags &
-		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
-		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
-		    zio == zio->io_logical) {
-			/*
-			 * For logical I/O requests, tell the SPA to log the
-			 * error and generate a logical data ereport.
-			 */
-			spa_log_error(zio->io_spa, &zio->io_bookmark,
-			    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
-			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
-			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
-		}
 	}
 
 	if (zio->io_error && zio == zio->io_logical) {
@@ -6285,6 +6315,29 @@ zio_done(zio_t *zio)
 		 * to send out preliminary ereports before we suspend
 		 * processing.
 		 */
+
+		/*
+		 * Tell the SPA to log the error and generate a logical data
+		 * ereport, unless the same data will be written again: by
+		 * this write, reexecuted, or, for a dmu_sync() write, by the
+		 * txg the ZIL then waits for.  A write that suspends the pool
+		 * is written again only if the pool resumes, so it still
+		 * posts the data ereport, but stays out of the error log.
+		 */
+		if ((zio->io_error == EIO || !(zio->io_flags &
+		    (ZIO_FLAG_SPECULATIVE | ZIO_FLAG_DONT_PROPAGATE))) &&
+		    !(zio->io_post & ZIO_POST_DIO_CHKSUM_ERR) &&
+		    !(IO_IS_ALLOCATING(zio) &&
+		    ((zio->io_post & ZIO_POST_REEXECUTE) ||
+		    (zio->io_flags & ZIO_FLAG_ZILWRITE)))) {
+			if (!(IO_IS_ALLOCATING(zio) &&
+			    (zio->io_post & ZIO_POST_SUSPEND))) {
+				spa_log_error(zio->io_spa, &zio->io_bookmark,
+				    BP_GET_PHYSICAL_BIRTH(zio->io_bp));
+			}
+			(void) zfs_ereport_post(FM_EREPORT_ZFS_DATA,
+			    zio->io_spa, NULL, &zio->io_bookmark, zio, 0);
+		}
 	}
 
 	/*

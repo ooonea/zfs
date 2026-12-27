@@ -24,11 +24,12 @@
  *     under sponsorship from the FreeBSD Foundation.
  * Copyright (c) 2021 Allan Jude
  * Copyright (c) 2021 Toomas Soome <tsoome@me.com>
- * Copyright (c) 2023, 2024, Klara Inc.
+ * Copyright (c) 2023, 2024, 2026, Klara Inc.
  * Copyright (c) 2023, Rob Norris <robn@despairlabs.com>
  * Copyright (c) 2026, TrueNAS.
  * Copyright 2026 Edgecast Cloud LLC.
  * Copyright 2026 Oxide Computer Company
+ * Copyright (c) 2026, Hewlett Packard Enterprise Development LP.
  */
 
 #include <stdio.h>
@@ -108,6 +109,7 @@ enum {
 	ARG_BLOCK_BIN_MODE,
 	ARG_BLOCK_CLASSES,
 	ARG_ANYRAID_MAP,
+	ARG_ERRLOG,
 };
 
 static const char cmdname[] = "zdb";
@@ -344,9 +346,30 @@ typedef struct metaslab_verify {
 	uint64_t mv_end;
 
 	/*
+	 * When not 0, the metaslab's changes go to the log space maps, and
+	 * its own space map gets them when it is flushed, under the txg of
+	 * the flush.
+	 */
+	uint64_t mv_unflushed_txg;
+
+	/*
 	 * What's currently allocated for this metaslab.
 	 */
 	zfs_range_tree_t *mv_allocated;
+
+	/*
+	 * Whether the entries come from the metaslab's own space map, as
+	 * opposed to the log space maps.
+	 */
+	boolean_t mv_ms_sm;
+
+	/*
+	 * Livelist ALLOCs that a FREE entry of the metaslab's own space map
+	 * with their birth txg covers, until an ALLOC entry places them
+	 * again or a later FREE entry reports them [see
+	 * verify_livelist_allocs()].
+	 */
+	zfs_btree_t mv_freed_at_birth;
 } metaslab_verify_t;
 
 typedef void ll_iter_t(dsl_deadlist_t *ll, void *arg);
@@ -395,13 +418,52 @@ iterate_through_spacemap_logs(spa_t *spa, zdb_log_sm_cb_t cb, void *arg)
 }
 
 static void
+report_livelist_alloc_freed(const sublivelist_verify_block_t *svb,
+    uint64_t txg)
+{
+	(void) printf("ERROR: Livelist ALLOC [%llx:%llx] "
+	    "from TXG %llx FREED at TXG %llx\n",
+	    (u_longlong_t)DVA_GET_OFFSET(&svb->svb_dva),
+	    (u_longlong_t)DVA_GET_ASIZE(&svb->svb_dva),
+	    (u_longlong_t)svb->svb_allocated_txg,
+	    (u_longlong_t)txg);
+	corruption_found = B_TRUE;
+}
+
+static void
+report_livelist_alloc_freed_at_birth(const sublivelist_verify_block_t *svb)
+{
+	(void) printf("ERROR: Livelist ALLOC [%llx:%llx] from TXG %llx "
+	    "freed in its birth TXG and not allocated again\n",
+	    (u_longlong_t)DVA_GET_OFFSET(&svb->svb_dva),
+	    (u_longlong_t)DVA_GET_ASIZE(&svb->svb_dva),
+	    (u_longlong_t)svb->svb_allocated_txg);
+	corruption_found = B_TRUE;
+}
+
+/*
+ * Return the first block of the tree at or after the offset in the vdev,
+ * and set where to its index.
+ */
+static sublivelist_verify_block_t *
+livelist_block_find(zfs_btree_t *tree, uint64_t vdid, uint64_t offset,
+    zfs_btree_index_t *where)
+{
+	sublivelist_verify_block_t svb = {{{0}}};
+	DVA_SET_VDEV(&svb.svb_dva, vdid);
+	DVA_SET_OFFSET(&svb.svb_dva, offset);
+	DVA_SET_ASIZE(&svb.svb_dva, 0);
+
+	sublivelist_verify_block_t *found = zfs_btree_find(tree, &svb, where);
+	if (found == NULL)
+		found = zfs_btree_next(tree, where, where);
+	return (found);
+}
+
+static void
 verify_livelist_allocs(metaslab_verify_t *mv, uint64_t txg,
     uint64_t offset, uint64_t size)
 {
-	sublivelist_verify_block_t svb = {{{0}}};
-	DVA_SET_VDEV(&svb.svb_dva, mv->mv_vdid);
-	DVA_SET_OFFSET(&svb.svb_dva, offset);
-	DVA_SET_ASIZE(&svb.svb_dva, 0);
 	zfs_btree_index_t where;
 	uint64_t end_offset = offset + size;
 
@@ -410,23 +472,78 @@ verify_livelist_allocs(metaslab_verify_t *mv, uint64_t txg,
 	 *  Then, look for other livelist entries that fall within the range
 	 *  of the spacemap entry as it may have been condensed
 	 */
-	sublivelist_verify_block_t *found =
-	    zfs_btree_find(&mv->mv_livelist_allocs, &svb, &where);
-	if (found == NULL) {
-		found = zfs_btree_next(&mv->mv_livelist_allocs, &where, &where);
-	}
+	sublivelist_verify_block_t *found = livelist_block_find(
+	    &mv->mv_livelist_allocs, mv->mv_vdid, offset, &where);
 	for (; found != NULL && DVA_GET_VDEV(&found->svb_dva) == mv->mv_vdid &&
 	    DVA_GET_OFFSET(&found->svb_dva) < end_offset;
 	    found = zfs_btree_next(&mv->mv_livelist_allocs, &where, &where)) {
-		if (found->svb_allocated_txg <= txg) {
-			(void) printf("ERROR: Livelist ALLOC [%llx:%llx] "
-			    "from TXG %llx FREED at TXG %llx\n",
-			    (u_longlong_t)DVA_GET_OFFSET(&found->svb_dva),
-			    (u_longlong_t)DVA_GET_ASIZE(&found->svb_dva),
-			    (u_longlong_t)found->svb_allocated_txg,
-			    (u_longlong_t)txg);
-			corruption_found = B_TRUE;
+		if (found->svb_allocated_txg > txg)
+			continue;
+
+		/*
+		 * The metaslab's own space map gets FREE entries with a txg
+		 * before the ALLOC entries of that txg: a flush of the log
+		 * space maps writes the frees of earlier txgs, and a condense
+		 * writes what the txg is allocating as free.  A block born in
+		 * that txg can lie in such an entry, so it is an error only
+		 * if no ALLOC entry places it again.
+		 */
+		if (mv->mv_ms_sm && found->svb_allocated_txg == txg) {
+			zfs_btree_index_t fwhere;
+			if (zfs_btree_find(&mv->mv_freed_at_birth, found,
+			    &fwhere) == NULL) {
+				zfs_btree_add_idx(&mv->mv_freed_at_birth,
+				    found, &fwhere);
+			}
+		} else {
+			/*
+			 * This entry reports the block, so do not report it
+			 * again when the metaslab is done.
+			 */
+			zfs_btree_index_t fwhere;
+			if (zfs_btree_find(&mv->mv_freed_at_birth, found,
+			    &fwhere) != NULL) {
+				zfs_btree_remove_idx(&mv->mv_freed_at_birth,
+				    &fwhere);
+			}
+			report_livelist_alloc_freed(found, txg);
 		}
+	}
+}
+
+/*
+ * Drop the blocks of mv_freed_at_birth that an ALLOC entry places again:
+ * an entry with their birth txg, from the metaslab's own space map or the
+ * log space map of that txg, or, in a metaslab that uses the log space
+ * maps, any later entry of its own space map, where a flush after that
+ * txg writes its allocations under the txg of the flush.
+ */
+static void
+verify_livelist_allocs_placed(metaslab_verify_t *mv, uint64_t txg,
+    uint64_t offset, uint64_t size)
+{
+	if (zfs_btree_numnodes(&mv->mv_freed_at_birth) == 0)
+		return;
+
+	zfs_btree_index_t where;
+	uint64_t end_offset = offset + size;
+
+	sublivelist_verify_block_t *found = livelist_block_find(
+	    &mv->mv_freed_at_birth, mv->mv_vdid, offset, &where);
+	while (found != NULL && DVA_GET_OFFSET(&found->svb_dva) < end_offset) {
+		boolean_t placed = found->svb_allocated_txg == txg ||
+		    (mv->mv_ms_sm && mv->mv_unflushed_txg != 0 &&
+		    found->svb_allocated_txg < txg);
+		if (!placed) {
+			found = zfs_btree_next(&mv->mv_freed_at_birth, &where,
+			    &where);
+			continue;
+		}
+		sublivelist_verify_block_t svb = *found;
+		zfs_btree_remove_idx(&mv->mv_freed_at_birth, &where);
+		found = zfs_btree_find(&mv->mv_freed_at_birth, &svb, &where);
+		ASSERT0P(found);
+		found = zfs_btree_next(&mv->mv_freed_at_birth, &where, &where);
 	}
 }
 
@@ -474,6 +591,8 @@ metaslab_spacemap_validation_cb(space_map_entry_t *sme, void *arg)
 		 * it is not listed as allocated in the livelist.
 		 */
 		verify_livelist_allocs(mv, txg, offset, size);
+	} else {
+		verify_livelist_allocs_placed(mv, txg, offset, size);
 	}
 	return (0);
 }
@@ -489,7 +608,7 @@ spacemap_check_sm_log_cb(spa_t *spa, space_map_entry_t *sme,
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
 
 	/* skip indirect vdevs */
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	if (vdev_id != mv->mv_vdid)
@@ -510,12 +629,14 @@ spacemap_check_sm_log_cb(spa_t *spa, space_map_entry_t *sme,
 static void
 spacemap_check_sm_log(spa_t *spa, metaslab_verify_t *mv)
 {
+	mv->mv_ms_sm = B_FALSE;
 	iterate_through_spacemap_logs(spa, spacemap_check_sm_log_cb, mv);
 }
 
 static void
 spacemap_check_ms_sm(space_map_t  *sm, metaslab_verify_t *mv)
 {
+	mv->mv_ms_sm = B_TRUE;
 	if (sm == NULL)
 		return;
 
@@ -607,8 +728,18 @@ mv_populate_livelist_allocs(metaslab_verify_t *mv, sublivelist_verify_t *sv)
  * the spacemaps. Also report any ALLOCs from the livelists that
  * belong to indirect vdevs (e.g. their vdev completed removal).
  *
+ * A FREE entry of the metaslab's own spacemap with the TXG stamp of the
+ * block it covers is not an error by itself: flushing the log spacemaps
+ * and condensing write such entries for space that the TXG is allocating.
+ * The block is reported when the metaslab is done, as freed in its birth
+ * TXG, unless a later FREE entry reports it first or a later ALLOC entry
+ * places it again: one with the same TXG or, in a metaslab that uses the
+ * log spacemaps, any later one of its own spacemap.
+ *
  * Note that this will miss Log Spacemap entries that cancelled each other
- * out before being flushed to the metaslab, so we are not guaranteed
+ * out before being flushed to the metaslab, and, among the entries written
+ * before the pool used the log spacemaps, a block freed in the TXG of its
+ * birth whose space was allocated again, so we are not guaranteed
  * to match all erroneous ALLOCs.
  */
 static void
@@ -651,7 +782,11 @@ livelist_metaslab_validate(spa_t *spa)
 			mv.mv_msid = m->ms_id;
 			mv.mv_start = m->ms_start;
 			mv.mv_end = m->ms_start + m->ms_size;
+			mv.mv_unflushed_txg = metaslab_unflushed_txg(m);
 			zfs_btree_create(&mv.mv_livelist_allocs,
+			    livelist_block_compare, NULL,
+			    sizeof (sublivelist_verify_block_t));
+			zfs_btree_create(&mv.mv_freed_at_birth,
 			    livelist_block_compare, NULL,
 			    sizeof (sublivelist_verify_block_t));
 
@@ -659,6 +794,14 @@ livelist_metaslab_validate(spa_t *spa)
 
 			spacemap_check_ms_sm(m->ms_sm, &mv);
 			spacemap_check_sm_log(spa, &mv);
+
+			zfs_btree_index_t *cookie = NULL;
+			sublivelist_verify_block_t *svb;
+			while ((svb = zfs_btree_destroy_nodes(
+			    &mv.mv_freed_at_birth, &cookie)) != NULL) {
+				report_livelist_alloc_freed_at_birth(svb);
+			}
+			zfs_btree_destroy(&mv.mv_freed_at_birth);
 
 			zfs_range_tree_vacate(mv.mv_allocated, NULL, NULL);
 			zfs_range_tree_destroy(mv.mv_allocated);
@@ -728,10 +871,12 @@ usage(void)
 	    "\t%s -E [-A] word0:word1:...:word15\n"
 	    "\t%s -S [-AP] [-e [-V] [-p <path> ...]] [-U <cache>] "
 	    "<poolname>\n"
-	    "\t%s --anyraid-map <poolname> [<vdev> ...]\n\n",
+	    "\t%s --anyraid-map <poolname> [<vdev> ...]\n"
+	    "\t%s --errlog [-v] [-e [-V] [-p <path> ...]] [-U <cache>] "
+	    "<poolname>\n\n",
 	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
 	    cmdname, cmdname, cmdname, cmdname, cmdname, cmdname, cmdname,
-	    cmdname);
+	    cmdname, cmdname);
 
 	(void) fprintf(stderr, "    Dataset name must include at least one "
 	    "separator character '/' or '@'\n");
@@ -776,6 +921,8 @@ usage(void)
 	(void) fprintf(stderr, "        -E --embedded-block-pointer=INTEGER\n"
 	    "                                     decode and display block "
 	    "from an embedded block pointer\n");
+	(void) fprintf(stderr, "        --errlog                     "
+	    "dump the pool's persistent error log\n");
 	(void) fprintf(stderr, "        -h --history                 "
 	    "pool history\n");
 	(void) fprintf(stderr, "        -i --intent-logs             "
@@ -1024,9 +1171,21 @@ dump_zap_stats(objset_t *os, uint64_t object)
 
 	if (zs.zs_ptrtbl_len == 0) {
 		ASSERT(zs.zs_num_blocks == 1);
-		(void) printf("\tmicrozap: %llu bytes, %llu entries\n",
-		    (u_longlong_t)zs.zs_blocksize,
-		    (u_longlong_t)zs.zs_num_entries);
+		if (zs.zs_is_tinyzap) {
+			/* TinyZAP */
+			(void) printf("\ttinyzap: %llu bytes, %llu entries, "
+			    "stride %llu chunk=%llu num_chunks=%llu\n",
+			    (u_longlong_t)zs.zs_blocksize,
+			    (u_longlong_t)zs.zs_num_entries,
+			    (u_longlong_t)zs.zs_tinyzap_stride,
+			    (u_longlong_t)zs.zs_tinyzap_chunk,
+			    (u_longlong_t)zs.zs_tinyzap_num_chunks);
+		} else {
+			/* Plain MicroZAP */
+			(void) printf("\tmicrozap: %llu bytes, %llu entries\n",
+			    (u_longlong_t)zs.zs_blocksize,
+			    (u_longlong_t)zs.zs_num_entries);
+		}
 		return;
 	}
 
@@ -3946,9 +4105,10 @@ open_objset(const char *path, const void *tag, objset_t **osp)
 		}
 	}
 
-	int ds_hold_flags = key_loaded ? DS_HOLD_FLAG_DECRYPT : 0;
-
-	err = dmu_objset_hold_flags(path, ds_hold_flags, tag, osp);
+	if (key_loaded)
+		err = dmu_objset_hold_decrypt_unauthenticated(path, tag, osp);
+	else
+		err = dmu_objset_hold(path, tag, osp);
 	if (err != 0) {
 		(void) fprintf(stderr, "failed to hold dataset '%s': %s\n",
 		    path, strerror(err));
@@ -3973,7 +4133,7 @@ open_objset(const char *path, const void *tag, objset_t **osp)
 			    strerror(err));
 			dsl_dataset_long_rele(dmu_objset_ds(*osp), tag);
 			dsl_dataset_rele_flags(dmu_objset_ds(*osp),
-			    ds_hold_flags, tag);
+			    key_loaded ? DS_HOLD_FLAG_DECRYPT : 0, tag);
 			*osp = NULL;
 		}
 	}
@@ -4959,12 +5119,19 @@ dump_objset(objset_t *os)
 	    (double)max_slot_used);
 	(void) printf("\n");
 
+	/*
+	 * dmu_object_next() fails when it can't read the meta-dnode, e.g.
+	 * when every copy of one of its blocks is damaged.  Report it and
+	 * go on with the other datasets; the objects after the damage were
+	 * not counted.
+	 */
 	if (error != ESRCH) {
-		(void) fprintf(stderr, "dmu_object_next() = %d\n", error);
-		abort();
+		(void) printf("ERROR: dmu_object_next() = %d, not all "
+		    "objects were listed\n", error);
+		corruption_found = B_TRUE;
+	} else {
+		ASSERT3U(object_count, ==, usedobjs);
 	}
-
-	ASSERT3U(object_count, ==, usedobjs);
 
 	if (leaked_objects != 0) {
 		(void) printf("%d potentially leaked objects detected\n",
@@ -6221,6 +6388,7 @@ dump_one_objset(const char *dsname, void *arg)
 				global_feature_count[
 				    SPA_FEATURE_REDACTION_LIST_SPILL]++;
 			}
+			dnode_rele(rl, FTAG);
 		}
 		if (dbn->dbn_phys.zbm_flags & ZBM_FLAG_HAS_FBN)
 			global_feature_count[SPA_FEATURE_BOOKMARK_WRITTEN]++;
@@ -6551,13 +6719,14 @@ zdb_count_block(zdb_cb_t *zcb, const blkptr_t *bp, dmu_object_type_t type)
 		 * Find the block. This will create the entry in memory, but
 		 * we'll know if that happened by its refcount.
 		 */
-		ddt_entry_t *dde = ddt_lookup(ddt, bp, B_TRUE);
+		ddt_entry_t *dde;
+		int error = ddt_lookup(ddt, bp, B_TRUE, &dde);
 
 		/*
-		 * ddt_lookup() can return NULL when unique entries are pruned
-		 * from the DDT.
+		 * ddt_lookup() can fail when unique entries are pruned from
+		 * the DDT, or when the entry could not be read.
 		 */
-		if (dde == NULL) {
+		if (error != 0) {
 			ddt_exit(ddt);
 			goto ddt_done;
 		}
@@ -7314,7 +7483,7 @@ count_unflushed_space_cb(spa_t *spa, space_map_entry_t *sme,
 	uint64_t vdev_id = sme->sme_vdev;
 
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
@@ -7355,7 +7524,7 @@ load_unflushed_cb(spa_t *spa, space_map_entry_t *sme, uint64_t txg, void *arg)
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
 
 	/* skip indirect vdevs */
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
@@ -9350,7 +9519,7 @@ log_spacemap_obsolete_stats_cb(spa_t *spa, space_map_entry_t *sme,
 	lsos->lsos_total_entries++;
 
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
@@ -9385,6 +9554,94 @@ dump_log_spacemap_obsolete_stats(spa_t *spa)
 	(void) printf("%-8llu valid entries out of %-8llu - total\n\n",
 	    (u_longlong_t)lsos.lsos_valid_entries,
 	    (u_longlong_t)lsos.lsos_total_entries);
+}
+
+/*
+ * Print the path of an error log entry in the same format as
+ * "zpool status -v" uses for datasets that are not mounted.
+ */
+static void
+zdb_errlog_print_path(spa_t *spa, const zbookmark_phys_t *zb)
+{
+	dsl_dataset_t *ds;
+	objset_t *os;
+	char dsname[ZFS_MAX_DATASET_NAME_LEN];
+	char path[MAXPATHLEN];
+
+	if (zb->zb_objset == 0) {
+		/* special case for the MOS */
+		(void) printf(" <metadata>:<0x%llx>",
+		    (u_longlong_t)zb->zb_object);
+		return;
+	}
+
+	if (dsl_dataset_hold_obj(spa->spa_dsl_pool, zb->zb_objset, FTAG,
+	    &ds) != 0) {
+		(void) printf(" <0x%llx>:<0x%llx>",
+		    (u_longlong_t)zb->zb_objset, (u_longlong_t)zb->zb_object);
+		return;
+	}
+	dsl_dataset_name(ds, dsname);
+
+	if (dmu_objset_from_ds(ds, &os) == 0 &&
+	    zfs_obj_to_path(os, zb->zb_object, path, sizeof (path)) == 0) {
+		(void) printf(" %s:%s", dsname, path);
+	} else {
+		(void) printf(" %s:<0x%llx>", dsname,
+		    (u_longlong_t)zb->zb_object);
+	}
+	dsl_dataset_rele(ds, FTAG);
+}
+
+/*
+ * Print the pool's persistent error log, as "zpool status -v" would, but
+ * as raw bookmarks.  With -v, also resolve each bookmark to a path.
+ */
+static int
+zdb_dump_errlog(spa_t *spa)
+{
+	zbookmark_phys_t *errlog = NULL;
+	uint64_t size, unused;
+	int error;
+
+	size = spa_approx_errlog_size(spa) + 16;
+	for (;;) {
+		errlog = kmem_alloc(size * sizeof (*errlog), KM_SLEEP);
+		unused = size;
+		error = spa_get_errlog(spa, errlog, &unused);
+		if (error != ENOMEM)
+			break;
+		kmem_free(errlog, size * sizeof (*errlog));
+		size *= 2;
+	}
+	if (error != 0) {
+		(void) fprintf(stderr, "failed to read error log: %s\n",
+		    strerror(error));
+		kmem_free(errlog, size * sizeof (*errlog));
+		return (error);
+	}
+
+	(void) printf("%llu errors%s\n", (u_longlong_t)(size - unused),
+	    size - unused > 0 ? ":" : "");
+
+	if (dump_opt[ARG_ERRLOG] > 1)
+		dsl_pool_config_enter(spa->spa_dsl_pool, FTAG);
+	/* spa_get_errlog() fills the buffer from the end */
+	for (uint64_t i = unused; i < size; i++) {
+		const zbookmark_phys_t *zb = &errlog[i];
+
+		(void) printf("objset %llu object %llu level %lld blkid %llu",
+		    (u_longlong_t)zb->zb_objset, (u_longlong_t)zb->zb_object,
+		    (longlong_t)zb->zb_level, (u_longlong_t)zb->zb_blkid);
+		if (dump_opt[ARG_ERRLOG] > 1)
+			zdb_errlog_print_path(spa, zb);
+		(void) printf("\n");
+	}
+	if (dump_opt[ARG_ERRLOG] > 1)
+		dsl_pool_config_exit(spa->spa_dsl_pool, FTAG);
+
+	kmem_free(errlog, size * sizeof (*errlog));
+	return (0);
 }
 
 static void
@@ -9517,6 +9774,9 @@ dump_zpool(spa_t *spa)
 
 	if (rc == 0 && (dump_opt['b'] || dump_opt['c']))
 		rc = dump_block_stats(spa);
+
+	if (rc == 0 && dump_opt[ARG_ERRLOG])
+		rc = zdb_dump_errlog(spa);
 
 	if (rc == 0)
 		rc = verify_spacemap_refcounts(spa);
@@ -10772,6 +11032,8 @@ main(int argc, char **argv)
 		    ARG_BLOCK_CLASSES},
 		{"anyraid-map",		no_argument,		NULL,
 		    ARG_ANYRAID_MAP},
+		{"errlog",		no_argument,		NULL,
+		    ARG_ERRLOG},
 		{0, 0, 0, 0}
 	};
 
@@ -10804,6 +11066,7 @@ main(int argc, char **argv)
 		case 'y':
 		case 'Z':
 		case ARG_ALLOCATED:
+		case ARG_ERRLOG:
 			dump_opt[c]++;
 			dump_all = 0;
 			break;
@@ -11016,6 +11279,8 @@ main(int argc, char **argv)
 		if (dump_opt[c])
 			dump_opt[c] += verbose;
 	}
+	if (dump_opt[ARG_ERRLOG])
+		dump_opt[ARG_ERRLOG] += verbose;
 
 	argc -= optind;
 	argv += optind;

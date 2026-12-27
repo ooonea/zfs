@@ -27,6 +27,7 @@
 #include <sys/vfs.h>
 #include <sys/zpl.h>
 #include <sys/file.h>
+#include <sys/u8_textprep.h>
 
 static struct dentry *
 zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
@@ -67,10 +68,12 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 	crhold(cr);
 	cookie = spl_fstrans_mark();
 
-	/* If we are a case insensitive fs, we need the real name */
-	if (zfsvfs->z_case == ZFS_CASE_INSENSITIVE) {
+	/* Cache the stored name for case folding and normalization. */
+	if (zfsvfs->z_case == ZFS_CASE_INSENSITIVE)
 		zfs_flags = FIGNORECASE;
+	if (zfs_flags || (zfsvfs->z_norm & ~U8_TEXTPREP_TOUPPER)) {
 		pn_alloc(&pn);
+		(void) strlcpy(pn.pn_buf, dname(dentry), pn.pn_bufsize);
 		ppn = &pn;
 	}
 
@@ -86,8 +89,8 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 
 	if (error) {
 		/*
-		 * If we have a case sensitive fs, we do not want to
-		 * insert negative entries, so return NULL for ENOENT.
+		 * Normalizing lookups must not cache negative entries,
+		 * so return NULL for ENOENT.
 		 * Fall through if the error is not ENOENT. Also free memory.
 		 */
 		if (ppn) {
@@ -104,8 +107,7 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 	ip = ZTOI(zp);
 
 	/*
-	 * If we are case insensitive, call the correct function
-	 * to install the name.
+	 * Install the stored name for normalizing lookups.
 	 */
 	if (ppn) {
 		struct dentry *new_dentry;
@@ -127,7 +129,7 @@ zpl_lookup(struct inode *dir, struct dentry *dentry, unsigned int flags)
 
 void
 zpl_vap_init(vattr_t *vap, struct inode *dir, umode_t mode, cred_t *cr,
-    zidmap_t *idmap)
+    const zidmap_t *idmap)
 {
 	vap->va_mask = ATTR_MODE;
 	vap->va_mode = mode;
@@ -166,6 +168,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 4,
 	cred_t *cr = CRED();
 	znode_t *zp;
 	vattr_t *vap;
+	zpl_acl_init_t acl = { 0 };
 	int error;
 	fstrans_cookie_t cookie;
 
@@ -175,15 +178,18 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 4,
 
 	crhold(cr);
 	vap = kmem_zalloc(sizeof (vattr_t), KM_SLEEP);
-	zpl_vap_init(vap, dir, mode, cr, idmap);
-
 	cookie = spl_fstrans_mark();
-	error = -zfs_create_idmap(ITOZ(dir), dname(dentry), vap, 0,
-	    mode, &zp, cr, 0, NULL, idmap);
+	error = zpl_prepare_acl(dir, &mode, &acl);
+	if (error == 0)
+		zpl_vap_init(vap, dir, mode, cr, idmap);
+
+	if (error == 0)
+		error = -zfs_create_idmap(ITOZ(dir), dname(dentry), vap, 0,
+		    mode, &zp, cr, 0, NULL, idmap);
 	if (error == 0) {
 		error = zpl_xattr_security_init(ZTOI(zp), dir, &dentry->d_name);
 		if (error == 0)
-			error = zpl_init_acl(ZTOI(zp), dir);
+			error = zpl_apply_acl(ZTOI(zp), dir, &acl, idmap);
 
 		if (error) {
 			(void) zfs_remove(ITOZ(dir), dname(dentry), cr, 0);
@@ -200,6 +206,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_create, 4,
 		d_drop(dentry);
 	}
 
+	zpl_release_acl(&acl);
 	spl_fstrans_unmark(cookie);
 	kmem_free(vap, sizeof (vattr_t));
 	crfree(cr);
@@ -214,6 +221,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mknod, 4,
 	cred_t *cr = CRED();
 	znode_t *zp;
 	vattr_t *vap;
+	zpl_acl_init_t acl = { 0 };
 	int error;
 	fstrans_cookie_t cookie;
 
@@ -230,16 +238,20 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mknod, 4,
 
 	crhold(cr);
 	vap = kmem_zalloc(sizeof (vattr_t), KM_SLEEP);
-	zpl_vap_init(vap, dir, mode, cr, idmap);
-	vap->va_rdev = rdev;
-
 	cookie = spl_fstrans_mark();
-	error = -zfs_create_idmap(ITOZ(dir), dname(dentry), vap, 0,
-	    mode, &zp, cr, 0, NULL, idmap);
+	error = zpl_prepare_acl(dir, &mode, &acl);
+	if (error == 0) {
+		zpl_vap_init(vap, dir, mode, cr, idmap);
+		vap->va_rdev = rdev;
+	}
+
+	if (error == 0)
+		error = -zfs_create_idmap(ITOZ(dir), dname(dentry), vap, 0,
+		    mode, &zp, cr, 0, NULL, idmap);
 	if (error == 0) {
 		error = zpl_xattr_security_init(ZTOI(zp), dir, &dentry->d_name);
 		if (error == 0)
-			error = zpl_init_acl(ZTOI(zp), dir);
+			error = zpl_apply_acl(ZTOI(zp), dir, &acl, idmap);
 
 		if (error) {
 			(void) zfs_remove(ITOZ(dir), dname(dentry), cr, 0);
@@ -256,6 +268,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mknod, 4,
 		d_drop(dentry);
 	}
 
+	zpl_release_acl(&acl);
 	spl_fstrans_unmark(cookie);
 	kmem_free(vap, sizeof (vattr_t));
 	crfree(cr);
@@ -275,21 +288,26 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_tmpfile, 3,
 	cred_t *cr = CRED();
 	struct inode *ip;
 	vattr_t *vap;
+	zpl_acl_init_t acl = { 0 };
 	int error;
 	fstrans_cookie_t cookie;
 
 	crhold(cr);
 	vap = kmem_zalloc(sizeof (vattr_t), KM_SLEEP);
+	cookie = spl_fstrans_mark();
 	/*
 	 * The VFS does not apply the umask, therefore it is applied here
 	 * when POSIX ACLs are not enabled.
 	 */
 	if (!IS_POSIXACL(dir))
 		mode &= ~current_umask();
-	zpl_vap_init(vap, dir, mode, cr, idmap);
+	error = zpl_prepare_acl(dir, &mode, &acl);
+	if (error == 0)
+		zpl_vap_init(vap, dir, mode, cr, idmap);
 
-	cookie = spl_fstrans_mark();
-	error = -zfs_tmpfile_idmap(dir, vap, 0, mode, &ip, cr, 0, NULL, idmap);
+	if (error == 0)
+		error = -zfs_tmpfile_idmap(dir, vap, 0, mode, &ip, cr, 0,
+		    NULL, idmap);
 	if (error == 0) {
 		/* d_tmpfile will do drop_nlink, so we should set it first */
 		set_nlink(ip, 1);
@@ -304,7 +322,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_tmpfile, 3,
 		error = zpl_xattr_security_init(ip, dir, &dentry->d_name);
 #endif
 		if (error == 0)
-			error = zpl_init_acl(ip, dir);
+			error = zpl_apply_acl(ip, dir, &acl, idmap);
 #ifdef HAVE_TMPFILE_FILE
 		error = finish_open_simple(file, error);
 #endif
@@ -314,6 +332,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_tmpfile, 3,
 		 */
 	}
 
+	zpl_release_acl(&acl);
 	spl_fstrans_unmark(cookie);
 	kmem_free(vap, sizeof (vattr_t));
 	crfree(cr);
@@ -359,6 +378,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mkdir, 3,
 	cred_t *cr = CRED();
 	vattr_t *vap;
 	znode_t *zp;
+	zpl_acl_init_t acl = { 0 };
 	int error;
 	fstrans_cookie_t cookie;
 
@@ -369,15 +389,19 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mkdir, 3,
 
 	crhold(cr);
 	vap = kmem_zalloc(sizeof (vattr_t), KM_SLEEP);
-	zpl_vap_init(vap, dir, mode | S_IFDIR, cr, idmap);
-
 	cookie = spl_fstrans_mark();
-	error = -zfs_mkdir_idmap(ITOZ(dir), dname(dentry), vap, &zp, cr, 0,
-	    NULL, idmap);
+	mode |= S_IFDIR;
+	error = zpl_prepare_acl(dir, &mode, &acl);
+	if (error == 0)
+		zpl_vap_init(vap, dir, mode, cr, idmap);
+
+	if (error == 0)
+		error = -zfs_mkdir_idmap(ITOZ(dir), dname(dentry), vap, &zp,
+		    cr, 0, NULL, idmap);
 	if (error == 0) {
 		error = zpl_xattr_security_init(ZTOI(zp), dir, &dentry->d_name);
 		if (error == 0)
-			error = zpl_init_acl(ZTOI(zp), dir);
+			error = zpl_apply_acl(ZTOI(zp), dir, &acl, idmap);
 
 		if (error) {
 			(void) zfs_rmdir(ITOZ(dir), dname(dentry), NULL, cr, 0);
@@ -394,6 +418,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_mkdir, 3,
 		d_drop(dentry);
 	}
 
+	zpl_release_acl(&acl);
 	spl_fstrans_unmark(cookie);
 	kmem_free(vap, sizeof (vattr_t));
 	crfree(cr);
@@ -457,6 +482,25 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_getattr, 4,
 			stat->dio_mem_align = PAGE_SIZE;
 			stat->dio_offset_align = align;
 			stat->result_mask |= STATX_DIOALIGN;
+		}
+	}
+#endif
+
+#ifdef STATX_DIO_READ_ALIGN
+	/*
+	 * Direct reads only need to be page-aligned (see zfs_setup_direct()),
+	 * whereas direct writes need the larger alignment returned in
+	 * dio_offset_align to avoid falling back to the ARC. The read
+	 * alignment is defined relative to dio_offset_align, so fill that in
+	 * as well even if STATX_DIOALIGN was not requested.
+	 */
+	if (request_mask & STATX_DIO_READ_ALIGN) {
+		uint64_t align;
+		if (zfs_get_direct_alignment(zp, &align) == 0) {
+			stat->dio_mem_align = PAGE_SIZE;
+			stat->dio_offset_align = align;
+			stat->dio_read_offset_align = PAGE_SIZE;
+			stat->result_mask |= STATX_DIO_READ_ALIGN;
 		}
 	}
 #endif
@@ -528,7 +572,7 @@ ZPL_IDMAP_IOP_DEFINE(int, zpl_setattr, 2,
 	cookie = spl_fstrans_mark();
 	error = -zfs_setattr_idmap(ITOZ(ip), vap, 0, cr, idmap);
 	if (!error && (ia->ia_valid & ATTR_MODE))
-		error = zpl_chmod_acl(ip);
+		error = zpl_chmod_acl(ip, idmap);
 
 	spl_fstrans_unmark(cookie);
 	kmem_free(vap, sizeof (vattr_t));
@@ -713,13 +757,13 @@ out:
 ZPL_IDMAP_IOP_DEFINE(int, zpl_set_acl, 3,
     struct dentry *, dentry, struct posix_acl *, acl, int, type)
 {
-	return (zpl_set_posix_acl(d_inode(dentry), acl, type));
+	return (zpl_set_posix_acl(d_inode(dentry), acl, type, idmap));
 }
 #else
 ZPL_IDMAP_IOP_DEFINE(int, zpl_set_acl, 3,
     struct inode *, ip, struct posix_acl *, acl, int, type)
 {
-	return (zpl_set_posix_acl(ip, acl, type));
+	return (zpl_set_posix_acl(ip, acl, type, idmap));
 }
 #endif
 

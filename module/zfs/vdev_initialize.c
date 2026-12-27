@@ -71,6 +71,13 @@ vdev_initialize_zap_update_sync(void *arg, dmu_tx_t *tx)
 	objset_t *mos = vd->vdev_spa->spa_meta_objset;
 
 	if (last_offset > 0) {
+		/*
+		 * vdev_initialize_offset[] holds physical offsets, which
+		 * include the front labels.  The last offset is compared with
+		 * vdev_xlate() ranges, which start at the allocatable space.
+		 */
+		ASSERT3U(last_offset, >=, VDEV_LABEL_START_SIZE);
+		last_offset -= VDEV_LABEL_START_SIZE;
 		vd->vdev_initialize_last_offset = last_offset;
 		VERIFY0(zap_update(mos, vd->vdev_leaf_zap,
 		    VDEV_LEAF_ZAP_INITIALIZE_LAST_OFFSET,
@@ -309,13 +316,27 @@ vdev_initialize_block_fill(void *buf, size_t len, void *arg)
 }
 
 static abd_t *
-vdev_initialize_block_alloc(uint64_t value)
+vdev_initialize_block_alloc(vdev_t *vd)
 {
-	/* Allocate ABD for filler data */
-	abd_t *data = abd_alloc_for_io(zfs_initialize_chunk_size, B_FALSE);
+	/*
+	 * Use the top-level vdev's ashift: the ranges we write are aligned
+	 * to it, and it is never smaller than any child's sector size. A
+	 * leaf's own vdev_ashift is only its logical sector size, which can
+	 * be smaller.
+	 */
+	uint64_t align = 1ULL << vd->vdev_top->vdev_ashift;
+	uint64_t chunk_size = zfs_initialize_chunk_size;
+	uint64_t value = vd->vdev_initialize_value;
 
-	ASSERT0(zfs_initialize_chunk_size % sizeof (uint64_t));
-	(void) abd_iterate_func(data, 0, zfs_initialize_chunk_size,
+	/* Snapshot and normalize the tunable for this initialization thread. */
+	chunk_size = MIN(MAX(chunk_size, align), SPA_MAXBLOCKSIZE);
+	chunk_size = P2ALIGN_TYPED(chunk_size, align, uint64_t);
+
+	/* Allocate ABD for filler data */
+	abd_t *data = abd_alloc_for_io(chunk_size, B_FALSE);
+
+	ASSERT0(chunk_size % align);
+	(void) abd_iterate_func(data, 0, chunk_size,
 	    vdev_initialize_block_fill, &value);
 
 	return (data);
@@ -333,6 +354,7 @@ vdev_initialize_ranges(vdev_t *vd, abd_t *data)
 	zfs_range_tree_t *rt = vd->vdev_initialize_tree;
 	zfs_btree_t *bt = &rt->rt_root;
 	zfs_btree_index_t where;
+	uint64_t chunk_size = abd_get_size(data);
 
 	for (zfs_range_seg_t *rs = zfs_btree_first(bt, &where); rs != NULL;
 	    rs = zfs_btree_next(bt, &where, &where)) {
@@ -341,16 +363,15 @@ vdev_initialize_ranges(vdev_t *vd, abd_t *data)
 
 		/* Split range into legally-sized physical chunks */
 		uint64_t writes_required =
-		    ((size - 1) / zfs_initialize_chunk_size) + 1;
+		    ((size - 1) / chunk_size) + 1;
 
 		for (uint64_t w = 0; w < writes_required; w++) {
 			int error;
 
 			error = vdev_initialize_write(vd,
 			    VDEV_LABEL_START_SIZE + zfs_rs_get_start(rs, rt) +
-			    (w * zfs_initialize_chunk_size),
-			    MIN(size - (w * zfs_initialize_chunk_size),
-			    zfs_initialize_chunk_size), data);
+			    (w * chunk_size),
+			    MIN(size - (w * chunk_size), chunk_size), data);
 			if (error != 0)
 				return (error);
 		}
@@ -375,7 +396,7 @@ vdev_initialize_xlate_progress(void *arg, zfs_range_seg64_t *physical_rs)
 	uint64_t size = physical_rs->rs_end - physical_rs->rs_start;
 	vd->vdev_initialize_bytes_est += size;
 
-	if (vd->vdev_initialize_last_offset > physical_rs->rs_end) {
+	if (vd->vdev_initialize_last_offset >= physical_rs->rs_end) {
 		vd->vdev_initialize_bytes_done += size;
 	} else if (vd->vdev_initialize_last_offset > physical_rs->rs_start &&
 	    vd->vdev_initialize_last_offset < physical_rs->rs_end) {
@@ -426,7 +447,7 @@ vdev_initialize_calculate_progress(vdev_t *vd)
 			    vdev_initialize_xlate_last_rs_end, &last_rs_end);
 		}
 
-		if (vd->vdev_initialize_last_offset > last_rs_end) {
+		if (vd->vdev_initialize_last_offset >= last_rs_end) {
 			vd->vdev_initialize_bytes_done += ms_free;
 			vd->vdev_initialize_bytes_est += ms_free;
 			mutex_exit(&msp->ms_lock);
@@ -474,6 +495,14 @@ vdev_initialize_load(vdev_t *vd)
 			vd->vdev_initialize_last_offset = 0;
 			err = 0;
 		}
+		/*
+		 * Resume from a sector boundary: an initialize that ran with
+		 * a chunk size that was not a multiple of the top-level
+		 * sector size may have stopped in the middle of a sector.
+		 */
+		vd->vdev_initialize_last_offset = P2ALIGN_TYPED(
+		    vd->vdev_initialize_last_offset,
+		    1ULL << vd->vdev_top->vdev_ashift, uint64_t);
 	}
 
 	vdev_initialize_calculate_progress(vd);
@@ -536,10 +565,18 @@ vdev_initialize_thread(void *arg)
 	spa_config_enter(spa, SCL_CONFIG, FTAG, RW_READER);
 
 	vd->vdev_initialize_last_offset = 0;
-	VERIFY0(vdev_initialize_load(vd));
 
-	abd_t *deadbeef =
-	    vdev_initialize_block_alloc(vd->vdev_initialize_value);
+	/*
+	 * If the vdev was detached since we were started, it no longer has a
+	 * parent or a leaf ZAP, so its progress can't be loaded, and its
+	 * vdev_top may already have been freed.  The loop below won't run
+	 * either, so skip its setup too.
+	 */
+	abd_t *deadbeef = NULL;
+	if (!vd->vdev_detached) {
+		VERIFY0(vdev_initialize_load(vd));
+		deadbeef = vdev_initialize_block_alloc(vd);
+	}
 
 	vd->vdev_initialize_tree = zfs_range_tree_create_flags(
 	    NULL, ZFS_RANGE_SEG64, NULL, 0, 0,
@@ -601,11 +638,12 @@ vdev_initialize_thread(void *arg)
 	mutex_exit(&vd->vdev_initialize_io_lock);
 
 	zfs_range_tree_destroy(vd->vdev_initialize_tree);
-	vdev_initialize_block_free(deadbeef);
+	if (deadbeef != NULL)
+		vdev_initialize_block_free(deadbeef);
 	vd->vdev_initialize_tree = NULL;
 
 	mutex_enter(&vd->vdev_initialize_lock);
-	if (!vd->vdev_initialize_exit_wanted) {
+	if (!vd->vdev_initialize_exit_wanted && !vd->vdev_detached) {
 		if (vdev_writeable(vd)) {
 			vdev_initialize_change_state(vd,
 			    VDEV_INITIALIZE_COMPLETE);

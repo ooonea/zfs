@@ -973,8 +973,9 @@ vdev_raidz_map_alloc_expanded(zio_t *zio,
 			 * `b+c < reflow_offset_next` indicates that the copy
 			 * to the new location has been initiated. We know
 			 * that the copy has completed because we have the
-			 * rangelock, which is held exclusively while the
-			 * copy is in progress.
+			 * rangelock over the block's whole allocation (see
+			 * vdev_raidz_io_start()), which the copy holds
+			 * exclusively while it is in progress.
 			 */
 			if (row_use_scratch ||
 			    (row_phys_cols != physical_cols &&
@@ -2493,7 +2494,7 @@ vdev_raidz_min_attach_size(vdev_t *vd)
  *
  * In vdev_child_slow_outlier() it looks for outliers based on disk
  * latency from the most recent child reads.  Here we're checking if,
- * over time, a disk has has been an outlier too many times and is
+ * over time, a disk has been an outlier too many times and is
  * now in a sit out period.
  */
 boolean_t
@@ -2874,7 +2875,8 @@ vdev_raidz_io_start(zio_t *zio)
 			ASSERT3P(vd->vdev_spa->spa_raidz_expand, ==,
 			    &vdrz->vn_vre);
 			lr = zfs_rangelock_enter(&vdrz->vn_vre.vre_rangelock,
-			    zio->io_offset, zio->io_size, RL_READER);
+			    zio->io_offset, vdev_raidz_psize_to_asize_width(vd,
+			    zio->io_size, logical_width), RL_READER);
 			use_scratch =
 			    (RRSS_GET_STATE(&vd->vdev_spa->spa_ubsync) ==
 			    RRSS_SCRATCH_VALID);
@@ -3397,6 +3399,17 @@ vdev_raidz_io_done_verified(zio_t *zio, raidz_row_t *rr)
 			if (rc->rc_tgt_is_dspare)
 				aflags &= ~ZIO_FLAG_SPECULATIVE;
 
+			/*
+			 * A dRAID resilver repair of a spare or replacing
+			 * column which was read without error only needs to
+			 * reach the children which lack this txg, see
+			 * vdev_draid_io_start_read().  ZIO_FLAG_REPAIR_STALE
+			 * makes vdev_mirror_io_start_impl() skip the children
+			 * which already hold it.
+			 */
+			if (rc->rc_repair_stale_only && rc->rc_error == 0)
+				aflags |= ZIO_FLAG_REPAIR_STALE;
+
 			zio_nowait(zio_vdev_child_io(zio, NULL, cvd,
 			    rc->rc_offset, rc->rc_abd, rc->rc_size,
 			    ZIO_TYPE_WRITE,
@@ -3911,15 +3924,19 @@ vdev_raidz_io_done_reconstruct_known_missing(zio_t *zio, raidz_map_t *rm,
 		raidz_col_t *rc = &rr->rr_col[c];
 
 		/*
-		 * If scrubbing and a replacing/sparing child vdev determined
-		 * that not all of its children have an identical copy of the
-		 * data, then clear the error so the column is treated like
-		 * any other read and force a repair to correct the damage.
+		 * If scrubbing, or retrying a read (see
+		 * vdev_mirror_retry_compare()), and a replacing/sparing child
+		 * vdev determined that not all of its children have an
+		 * identical copy of the data, then clear the error so the
+		 * column is treated like any other read and force a repair
+		 * to correct the damage.
 		 */
 		if (rc->rc_error == ECKSUM) {
-			ASSERT(zio->io_flags & ZIO_FLAG_SCRUB);
+			ASSERT(zio->io_flags &
+			    (ZIO_FLAG_SCRUB | ZIO_FLAG_IO_RETRY));
 			vdev_raidz_checksum_error(zio, rc, rc->rc_abd);
 			rc->rc_force_repair = 1;
+			rc->rc_repair_stale_only = 0;
 			rc->rc_error = 0;
 		}
 
@@ -4024,7 +4041,7 @@ vdev_raidz_io_done_unrecoverable(zio_t *zio)
 			raidz_col_t *rc = &rr->rr_col[c];
 			vdev_t *cvd = zio->io_vd->vdev_child[rc->rc_devidx];
 
-			if (rc->rc_error != 0)
+			if (rc->rc_error != 0 || rc->rc_size == 0)
 				continue;
 
 			zio_bad_cksum_t zbc;
@@ -5131,6 +5148,12 @@ io_error_exit:
 }
 
 static boolean_t
+raidz_reflow_cancelled(void *arg)
+{
+	return (zthr_iscancelled(arg));
+}
+
+static boolean_t
 spa_raidz_expand_thread_check(void *arg, zthr_t *zthr)
 {
 	(void) zthr;
@@ -5267,6 +5290,20 @@ spa_raidz_expand_thread(void *arg, zthr_t *zthr)
 			spa_config_exit(spa, SCL_CONFIG, FTAG);
 
 			/*
+			 * Injection point for tests, before each copy:
+			 * "zinject -n raidz_expand:reflow" can delay or pause
+			 * the reflow here.  An error has no effect.  A pause
+			 * ends if we are cancelled (by an export), and we then
+			 * copy nothing more.
+			 */
+			if (ZINJECT_POINT_STOP(spa, "raidz_expand:reflow",
+			    raidz_reflow_cancelled, zthr, NULL)) {
+				spa_config_enter(spa, SCL_CONFIG, FTAG,
+				    RW_READER);
+				continue;
+			}
+
+			/*
 			 * If requested, pause the reflow when the amount
 			 * specified by raidz_expand_max_reflow_bytes is reached
 			 *
@@ -5338,13 +5375,24 @@ spa_raidz_expand_thread(void *arg, zthr_t *zthr)
 	 */
 	txg_wait_synced(spa->spa_dsl_pool, 0);
 
-	if (!zthr_iscancelled(zthr) &&
+	/*
+	 * vre_offset advances when a copy is issued, so a copy that fails
+	 * after the last one was issued leaves it at the end with
+	 * vre_failed_offset set.  raidz_reflow_sync() has then kept the
+	 * on-disk progress at vre_failed_offset, so the reflow is not
+	 * complete and must be retried from there like any failed copy.
+	 */
+	mutex_enter(&vre->vre_lock);
+	boolean_t failed = (vre->vre_failed_offset != UINT64_MAX);
+	mutex_exit(&vre->vre_lock);
+
+	if (!zthr_iscancelled(zthr) && !failed &&
 	    vre->vre_offset == raidvd->vdev_ms_count << raidvd->vdev_ms_shift) {
 		/*
-		 * We are not being canceled or paused, so the reflow must be
-		 * complete. In that case also mark it as completed on disk.
+		 * We are not being canceled or paused, and every copy has
+		 * succeeded, so the reflow must be complete. In that case
+		 * also mark it as completed on disk.
 		 */
-		ASSERT3U(vre->vre_failed_offset, ==, UINT64_MAX);
 		VERIFY0(dsl_sync_task(spa_name(spa), NULL,
 		    raidz_reflow_complete_sync, spa,
 		    0, ZFS_SPACE_CHECK_NONE));

@@ -69,6 +69,11 @@ exec_reason = 'Test user execute permissions required for utilities'
 renameat2_reason = 'Kernel renameat2 support required'
 
 #
+# FreeBSD has renameat2 since 15.1, but AT_RENAME_EXCHANGE only since 15.2.
+#
+renameat2_exchange_reason = 'Kernel AT_RENAME_EXCHANGE support required'
+
+#
 # Some tests require the statx(2) system call on Linux which was first
 # introduced in the 4.11 kernel.
 #
@@ -136,12 +141,6 @@ noreuse_reason = 'POSIX_FADV_NOREUSE needs Linux 6.3+'
 dontcache_reason = 'Kernel RWF_DONTCACHE support required'
 
 #
-# splice(2) does not lock the file offset, so a dry run of zfs send can
-# overwrite its own output when stdout is a file.
-#
-splice_fpos_reason = 'Kernel splice(2) does not lock the file position'
-
-#
 # Some tests skip themselves when kmemleak and CPU mitigations are enabled,
 # because they would run for too long.
 #
@@ -182,21 +181,12 @@ if sys.platform.startswith('freebsd'):
     known.update({
         'cli_root/zfs_receive/receive-o-x_props_override':
             ['FAIL', known_reason],
-        'cli_root/zpool_resilver/zpool_resilver_concurrent':
-            ['SKIP', na_reason],
         'zoned_uid/setup': ['SKIP', na_reason],
         'cli_root/zfs_unshare/zfs_unshare_008_pos': ['SKIP', na_reason],
         'cp_files/cp_files_002_pos': ['SKIP', na_reason],
         'link_count/link_count_001': ['SKIP', na_reason],
         'mmap/mmap_sync_001_pos': ['SKIP', na_reason],
         'uncached/uncached_dontcache': ['SKIP', na_reason],
-    })
-elif sys.platform.startswith('linux'):
-    known.update({
-        'casenorm/mixed_formd_lookup': ['FAIL', 7633],
-        'casenorm/mixed_formd_delete': ['FAIL', 7633],
-        'casenorm/sensitive_formd_lookup': ['FAIL', 7633],
-        'casenorm/sensitive_formd_delete': ['FAIL', 7633],
     })
 
 
@@ -216,12 +206,12 @@ maybe = {
     'channel_program/lua_core/setup': ['SKIP', zcp_reason],
     'channel_program/synctask_core/setup': ['SKIP', zcp_reason],
     'crtime/crtime_001_pos': ['SKIP', statx_reason],
-    'cli_root/zfs_share/zfs_share_concurrent_shares': ['FAIL', known_reason],
+    'cli_root/zfs_load-key/zfs_load-key_initramfs':
+        ['SKIP', 'initramfs-tools might be not available'],
     'cli_root/zfs_unshare/zfs_unshare_006_pos': ['SKIP', na_reason],
     'cli_root/zpool_import/import_devices_missing': ['FAIL', 16669],
     'cli_root/zpool_trim/setup': ['SKIP', trim_reason],
     'delegate/setup': ['SKIP', exec_reason],
-    'fault/auto_replace_002_pos': ['FAIL', known_reason],
     'fallocate/fallocate_punch-hole': ['SKIP', fspacectl_reason],
     'history/history_005_neg': ['FAIL', 6680],
     'history/history_010_pos': ['SKIP', exec_reason],
@@ -229,9 +219,6 @@ maybe = {
     'pam/setup': ['SKIP', "pamtester might be not available"],
     'projectquota/setup': ['SKIP', exec_reason],
     'renameat2/setup': ['SKIP', renameat2_reason],
-    'rsend/send-c_stream_size_estimate': ['FAIL', splice_fpos_reason],
-    'send_xdr_encoding/xdr_bookmark_raw_with_write': ['FAIL', 18491],
-    'send_xdr_encoding/xdr_resume_bookmark_raw_with_write': ['FAIL', 18491],
     'trim/setup': ['SKIP', trim_reason],
     'uncached/uncached_dontcache': ['SKIP', dontcache_reason],
     'uncached/uncached_noreuse': ['SKIP', noreuse_reason],
@@ -239,18 +226,13 @@ maybe = {
     'upgrade/upgrade_projectquota_002_pos': ['SKIP', project_id_reason],
     'user_namespace/setup': ['SKIP', user_ns_reason],
     'userquota/setup': ['SKIP', exec_reason],
+    'redundancy/redundancy_draid_spare_resilver': ['SKIP', known_reason],
 }
 
 if sys.platform.startswith('freebsd'):
     maybe.update({
-        'cli_root/zfs_copies/zfs_copies_002_pos': ['FAIL', known_reason],
-        'cli_root/zfs_inherit/zfs_inherit_001_neg': ['FAIL', known_reason],
-        'cli_root/zpool_import/zpool_import_012_pos': ['FAIL', known_reason],
-        'delegate/zfs_allow_003_pos': ['FAIL', known_reason],
         'pool_checkpoint/checkpoint_big_rewind': ['FAIL', 12622],
-        'pool_checkpoint/checkpoint_indirect': ['FAIL', 12623],
         'resilver/resilver_restart_001': ['FAIL', known_reason],
-        'zvol/zvol_misc/zvol_misc_volmode': ['FAIL', 16668],
         'bclone/bclone_crossfs_corner_cases': ['SKIP', cfr_cross_reason],
         'bclone/bclone_crossfs_corner_cases_limited':
             ['SKIP', cfr_cross_reason],
@@ -273,7 +255,9 @@ if sys.platform.startswith('freebsd'):
             ['SKIP', cfr_reason],
         'block_cloning/block_cloning_disabled_copyfilerange_clone':
             ['SKIP', cfr_reason],
-        'stat/statx_dioalign': ['SKIP', 'na_reason'],
+        'renameat2/renameat2_exchange': ['SKIP', renameat2_exchange_reason],
+        'stat/statx_dioalign': ['SKIP', na_reason],
+        'stat/statx_dioreadalign': ['SKIP', na_reason],
     })
 elif sys.platform.startswith('linux'):
     maybe.update({
@@ -326,9 +310,6 @@ elif sys.platform.startswith('linux'):
         'cp_files/cp_files_002_pos': ['SKIP', cfr_reason],
         'events/events_002_pos': ['FAIL', 18271],
         'fault/auto_online_002_pos': ['FAIL', 11889],
-        'fault/auto_replace_001_pos': ['FAIL', 14851],
-        'fault/auto_spare_002_pos': ['FAIL', 11889],
-        'fault/auto_spare_shared': ['FAIL', 11889],
         'fault/decompress_fault': ['FAIL', 11889],
         'idmap_mount/idmap_mount_001': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_002': ['SKIP', idmap_reason],
@@ -336,7 +317,8 @@ elif sys.platform.startswith('linux'):
         'idmap_mount/idmap_mount_004': ['SKIP', idmap_reason],
         'idmap_mount/idmap_mount_005': ['SKIP', idmap_reason],
         'io/io_uring': ['SKIP', 'io_uring support required'],
-        'stat/statx_dioalign': ['SKIP', 'statx_reason'],
+        'stat/statx_dioalign': ['SKIP', statx_reason],
+        'stat/statx_dioreadalign': ['SKIP', statx_reason],
         'zoned_uid/setup': ['SKIP', user_ns_reason],
     })
 

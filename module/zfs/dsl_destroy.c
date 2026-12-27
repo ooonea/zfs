@@ -38,6 +38,9 @@
 #include <sys/dsl_deadlist.h>
 #include <sys/zthr.h>
 #include <sys/spa_impl.h>
+#if defined(__linux__) && defined(_KERNEL)
+#include <sys/zone.h>
+#endif
 
 extern int zfs_snapshot_history_enabled;
 
@@ -559,8 +562,8 @@ dsl_destroy_snapshot_sync_impl(dsl_dataset_t *ds, boolean_t defer, dmu_tx_t *tx)
 	if (dsl_dataset_phys(ds)->ds_next_clones_obj != 0) {
 		uint64_t count __maybe_unused;
 		ASSERT0(zap_count(mos,
-		    dsl_dataset_phys(ds)->ds_next_clones_obj, &count) &&
-		    count == 0);
+		    dsl_dataset_phys(ds)->ds_next_clones_obj, &count));
+		ASSERT0(count);
 		VERIFY0(dmu_object_free(mos,
 		    dsl_dataset_phys(ds)->ds_next_clones_obj, tx));
 	}
@@ -594,6 +597,60 @@ dsl_destroy_snapshot_sync(void *arg, dmu_tx_t *tx)
 	dsl_dataset_rele(ds, FTAG);
 }
 
+typedef struct dsl_destroy_snapshots_arg {
+	nvlist_t *ddsa_snaps;
+	nvlist_t *ddsa_errlist;
+	boolean_t ddsa_defer;
+} dsl_destroy_snapshots_arg_t;
+
+static int
+dsl_destroy_snapshots_check(void *arg, dmu_tx_t *tx)
+{
+	dsl_destroy_snapshots_arg_t *ddsa = arg;
+	nvpair_t *pair;
+	int rv = 0;
+
+	/* dsl_sync_task() may call the check more than once. */
+	while ((pair = nvlist_next_nvpair(ddsa->ddsa_errlist, NULL)) != NULL)
+		fnvlist_remove_nvpair(ddsa->ddsa_errlist, pair);
+
+	for (pair = nvlist_next_nvpair(ddsa->ddsa_snaps, NULL);
+	    pair != NULL;
+	    pair = nvlist_next_nvpair(ddsa->ddsa_snaps, pair)) {
+		dsl_destroy_snapshot_arg_t snap = {
+			.ddsa_name = nvpair_name(pair),
+			.ddsa_defer = ddsa->ddsa_defer
+		};
+		int error = dsl_destroy_snapshot_check(&snap, tx);
+
+		if (error != 0) {
+			if (rv == 0)
+				rv = error;
+			fnvlist_add_int32(ddsa->ddsa_errlist, snap.ddsa_name,
+			    (int32_t)error);
+		}
+	}
+
+	return (rv);
+}
+
+static void
+dsl_destroy_snapshots_sync(void *arg, dmu_tx_t *tx)
+{
+	dsl_destroy_snapshots_arg_t *ddsa = arg;
+
+	for (nvpair_t *pair = nvlist_next_nvpair(ddsa->ddsa_snaps, NULL);
+	    pair != NULL;
+	    pair = nvlist_next_nvpair(ddsa->ddsa_snaps, pair)) {
+		dsl_destroy_snapshot_arg_t snap = {
+			.ddsa_name = nvpair_name(pair),
+			.ddsa_defer = ddsa->ddsa_defer
+		};
+
+		dsl_destroy_snapshot_sync(&snap, tx);
+	}
+}
+
 /*
  * The semantics of this function are described in the comment above
  * lzc_destroy_snaps().  To summarize:
@@ -615,30 +672,24 @@ dsl_destroy_snapshots_nvl(nvlist_t *snaps, boolean_t defer,
 		return (0);
 
 	const char *pool = nvpair_name(nvlist_next_nvpair(snaps, NULL));
+	dsl_destroy_snapshots_arg_t ddsa = {
+		.ddsa_snaps = snaps,
+		.ddsa_errlist = errlist,
+		.ddsa_defer = defer
+	};
+	int error = dsl_sync_task(pool, dsl_destroy_snapshots_check,
+	    dsl_destroy_snapshots_sync, &ddsa, 0, ZFS_SPACE_CHECK_DESTROY);
 
-	for (nvpair_t *pair = nvlist_next_nvpair(snaps, NULL);
-	    pair != NULL; pair = nvlist_next_nvpair(snaps, pair)) {
-		dsl_destroy_snapshot_arg_t ddsa = {
-			.ddsa_name = nvpair_name(pair),
-			.ddsa_defer = defer
-		};
-
-		int error = dsl_sync_task(pool, dsl_destroy_snapshot_check,
-		    dsl_destroy_snapshot_sync, &ddsa, 0,
-		    ZFS_SPACE_CHECK_DESTROY);
-
-		/*
-		 * lzc_destroy_snaps() is documented to fill the errlist with
-		 * int32 values.
-		 */
-		if (error != 0) {
-			fnvlist_add_int32(errlist, ddsa.ddsa_name,
+	/* A task-level failure applies to every snapshot in the batch. */
+	if (error != 0 && nvlist_empty(errlist)) {
+		for (nvpair_t *pair = nvlist_next_nvpair(snaps, NULL);
+		    pair != NULL; pair = nvlist_next_nvpair(snaps, pair)) {
+			fnvlist_add_int32(errlist, nvpair_name(pair),
 			    (int32_t)error);
-			return (error);
 		}
 	}
 
-	return (0);
+	return (error);
 }
 
 int
@@ -988,13 +1039,17 @@ dsl_async_clone_destroy(dsl_dataset_t *ds, dmu_tx_t *tx)
 		VERIFY0(zap_add(mos, DMU_POOL_DIRECTORY_OBJECT,
 		    DMU_POOL_DELETED_CLONES, sizeof (uint64_t), 1,
 		    &(zap_obj), tx));
-		spa->spa_livelists_to_delete = zap_obj;
 	} else if (error != 0) {
 		zfs_panic_recover("zfs: error %d was returned while looking "
 		    "up DMU_POOL_DELETED_CLONES in the zap", error);
 		return;
 	}
 	VERIFY0(zap_add_int(mos, zap_obj, to_delete, tx));
+	/*
+	 * Set this only once the zap holds an entry: the livelist zthr may
+	 * read the zap in open context as soon as this is set.
+	 */
+	spa->spa_livelists_to_delete = zap_obj;
 
 	/* Clone is no longer using space, now tracked by dp_free_dir */
 	dsl_deadlist_space(&dd->dd_livelist, &used, &comp, &uncomp);
@@ -1067,6 +1122,11 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 	objset_t *mos = dp->dp_meta_objset;
 	uint64_t obj, ddobj, prevobj = 0;
 	boolean_t rmorigin;
+#if defined(__linux__) && defined(_KERNEL)
+	char dsname[ZFS_MAX_DATASET_NAME_LEN];
+
+	dsl_dataset_name(ds, dsname);
+#endif
 
 	ASSERT3U(dsl_dataset_phys(ds)->ds_num_children, <=, 1);
 	ASSERT(ds->ds_prev == NULL ||
@@ -1228,6 +1288,9 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 	/* Delete errlog. */
 	if (spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_HEAD_ERRLOG))
 		spa_delete_dataset_errlog(dp->dp_spa, ds->ds_object, tx);
+#if defined(__linux__) && defined(_KERNEL)
+	zone_dataset_remove_uid(dsname);
+#endif
 }
 
 void

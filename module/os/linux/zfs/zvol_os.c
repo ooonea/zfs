@@ -588,10 +588,12 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		 * than zv_state_lock so that we don't need to acquire an
 		 * additional lock in this path.
 		 */
-		if (zv->zv_zilog == NULL) {
+		if (zv->zv_zilog == NULL &&
+		    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
 			rw_exit(&zv->zv_suspend_lock);
 			rw_enter(&zv->zv_suspend_lock, RW_WRITER);
-			if (zv->zv_zilog == NULL) {
+			if (zv->zv_zilog == NULL &&
+			    !(zv->zv_flags & ZVOL_RESUME_FAILED)) {
 				zv->zv_zilog = zil_open(zv->zv_objset,
 				    zvol_get_data, &zv->zv_kstat.dk_zil_sums);
 				zv->zv_flags |= ZVOL_WRITTEN_TO;
@@ -600,6 +602,12 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 				    ZIL_REPLAY_NEEDED));
 			}
 			rw_downgrade(&zv->zv_suspend_lock);
+		}
+
+		if (unlikely(zv->zv_flags & ZVOL_RESUME_FAILED)) {
+			rw_exit(&zv->zv_suspend_lock);
+			zvol_end_io(bio, rq, SET_ERROR(EIO));
+			goto out;
 		}
 
 		/*
@@ -661,6 +669,12 @@ zvol_request_impl(zvol_state_t *zv, struct bio *bio, struct request *rq,
 		}
 
 		rw_enter(&zv->zv_suspend_lock, RW_READER);
+
+		if (unlikely(zv->zv_flags & ZVOL_RESUME_FAILED)) {
+			rw_exit(&zv->zv_suspend_lock);
+			zvol_end_io(bio, rq, SET_ERROR(EIO));
+			goto out;
+		}
 
 		/* See comment in WRITE case above. */
 		if (force_sync) {
@@ -947,7 +961,9 @@ zvol_ioctl(struct block_device *bdev, fmode_t mode,
 		invalidate_bdev(bdev);
 		rw_enter(&zv->zv_suspend_lock, RW_READER);
 
-		if (!(zv->zv_flags & ZVOL_RDONLY))
+		if (zv->zv_flags & ZVOL_RESUME_FAILED)
+			error = SET_ERROR(EIO);
+		else if (!(zv->zv_flags & ZVOL_RDONLY))
 			txg_wait_synced(dmu_objset_pool(zv->zv_objset), 0);
 
 		rw_exit(&zv->zv_suspend_lock);
@@ -1506,12 +1522,33 @@ zvol_os_remove_minor(zvol_state_t *zv)
 
 	/*
 	 * Drop the state lock before calling del_gendisk(). There may be
-	 * callers waiting to acquire it, but del_gendisk() will block until
-	 * they exit, which would deadlock.
+	 * callers waiting to acquire it, but del_gendisk() or the wait below
+	 * will block until they exit, which would deadlock.
 	 */
 	mutex_exit(&zv->zv_state_lock);
 
+#ifdef HAVE_BLKDEV_BD_MUTEX
+	/*
+	 * zvol_open() and zvol_release() run under the whole disk's bd_mutex,
+	 * which del_gendisk() does not take on Linux 5.10 and older. Take it
+	 * once del_gendisk() is done, so that a caller that read private_data
+	 * before it was cleared is gone before zv is freed. Look the bdev up
+	 * first, as del_gendisk() unhashes it. bdget_disk() only allocates if
+	 * nobody holds the bdev, so if it fails there is nobody to wait for.
+	 */
+	struct block_device *bdev = bdget_disk(zso->zvo_disk, 0);
+#endif
+
 	del_gendisk(zso->zvo_disk);
+
+#ifdef HAVE_BLKDEV_BD_MUTEX
+	if (bdev != NULL) {
+		mutex_lock(&bdev->bd_mutex);
+		mutex_unlock(&bdev->bd_mutex);
+		bdput(bdev);
+	}
+#endif
+
 #if defined(HAVE_SUBMIT_BIO_IN_BLOCK_DEVICE_OPERATIONS) && \
 	(defined(HAVE_BLK_ALLOC_DISK) || defined(HAVE_BLK_ALLOC_DISK_2ARG))
 #if defined(HAVE_BLK_CLEANUP_DISK)
@@ -1755,7 +1792,7 @@ zvol_os_create_minor(const char *name)
 	if (error)
 		goto out_dmu_objset_disown;
 	ASSERT0P(zv->zv_zilog);
-	zv->zv_zilog = zil_open(os, zvol_get_data, &zv->zv_kstat.dk_zil_sums);
+	zv->zv_zilog = zil_open(os, NULL, &zv->zv_kstat.dk_zil_sums);
 	if (spa_writeable(dmu_objset_spa(os))) {
 		if (zil_replay_disable)
 			replayed_zil = zil_destroy(zv->zv_zilog, B_FALSE);

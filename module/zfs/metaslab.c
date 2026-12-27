@@ -55,14 +55,6 @@ uint64_t metaslab_force_ganging = SPA_MAXBLOCKSIZE + 1;
 uint_t metaslab_force_ganging_pct = 3;
 
 /*
- * For testing, delay the weight verification of active metaslabs by this
- * many milliseconds (see metaslab_verify_weight_and_frag()).  This widens
- * the window during which concurrent allocators may observe the metaslab
- * while it is being verified.
- */
-static uint_t metaslab_verify_weight_delay_ms = 0;
-
-/*
  * In pools where the log space map feature is not enabled we touch
  * multiple metaslabs (and their respective space maps) with each
  * transaction group. Thus, we benefit from having a small space map
@@ -2404,11 +2396,16 @@ metaslab_verify_weight_and_frag(metaslab_t *msp)
 	uint64_t frag = msp->ms_fragmentation;
 	uint64_t max_segsize = msp->ms_max_size;
 
-	if (was_active != 0 && metaslab_verify_weight_delay_ms != 0) {
-		zfs_dbgmsg("delaying %u ms: spa %s vdev %llu ms %llu",
-		    metaslab_verify_weight_delay_ms, spa_name(vd->vdev_spa),
-		    (u_longlong_t)vd->vdev_id, (u_longlong_t)msp->ms_id);
-		delay(MSEC_TO_TICK(metaslab_verify_weight_delay_ms));
+	/*
+	 * Injection point for tests: "zinject -n metaslab:verify_weight -D"
+	 * delays the verification of an active metaslab, which widens the
+	 * window in which allocators may look at it meanwhile.  ms_lock is
+	 * held, so don't pause here.
+	 */
+	if (was_active != 0) {
+		(void) ZINJECT_POINT(vd->vdev_spa, "metaslab:verify_weight",
+		    "vdev %llu ms %llu", (u_longlong_t)vd->vdev_id,
+		    (u_longlong_t)msp->ms_id);
 	}
 
 	/*
@@ -2845,8 +2842,7 @@ metaslab_unload(metaslab_t *msp)
 		    (u_longlong_t)msp->ms_id,
 		    (u_longlong_t)msp->ms_weight,
 		    (u_longlong_t)msp->ms_selected_txg,
-		    (u_longlong_t)(NSEC2SEC(msp->ms_unload_time) -
-		    msp->ms_selected_time),
+		    (u_longlong_t)(gethrestime_sec() - msp->ms_selected_time),
 		    (u_longlong_t)msp->ms_alloc_txg,
 		    (u_longlong_t)(msp->ms_unload_time -
 		    msp->ms_load_time) / 1000 / 1000,
@@ -3736,16 +3732,14 @@ metaslab_activate(metaslab_t *msp, int allocator, uint64_t activation_weight)
 	}
 
 	/*
-	 * If the metaslab has literally 0 space, it will have weight 0. In
+	 * Weight 0 means there's at most a tiny amount of free space. In
 	 * that case, don't bother activating it. This can happen if the
 	 * metaslab had space during find_valid_metaslab, but another thread
 	 * loaded it and used all that space while we were waiting to grab the
-	 * lock.
+	 * lock. It may have unalloc'd some space too.
 	 */
-	if (msp->ms_weight == 0) {
-		ASSERT0(zfs_range_tree_space(msp->ms_allocatable));
+	if (msp->ms_weight == 0)
 		return (SET_ERROR(ENOSPC));
-	}
 
 	if ((error = metaslab_activate_allocator(msp->ms_group, msp,
 	    allocator, activation_weight)) != 0) {
@@ -4710,9 +4704,11 @@ metaslab_sync_done(metaslab_t *msp, uint64_t txg)
 	 * periodically consumed by the vdev_autotrim_thread() which issues
 	 * trims for all ranges and then vacates the tree.  The ms_trim tree
 	 * can be discarded at any time with the sole consequence of recent
-	 * frees not being trimmed.
+	 * frees not being trimmed.  Don't collect the frees if none of the
+	 * vdev's leaves support TRIM.
 	 */
-	if (spa_get_autotrim(spa) == SPA_AUTOTRIM_ON) {
+	if (spa_get_autotrim(spa) == SPA_AUTOTRIM_ON &&
+	    vd->vdev_has_trim) {
 		zfs_range_tree_walk(*defer_tree, zfs_range_tree_add,
 		    msp->ms_trim);
 		if (!defer_allowed) {
@@ -5489,9 +5485,12 @@ metaslab_alloc_dva_range(spa_t *spa, metaslab_class_t *mc, uint64_t psize,
 	 * This will result in more split blocks when using device removal,
 	 * and a large number of split blocks coupled with ztest-induced
 	 * damage can result in extremely long reconstruction times.  This
-	 * will also test spilling from special to normal.
+	 * will also test spilling from special to normal.  A block at or below
+	 * spa_min_alloc can't be ganged (see zio_dva_allocate()), so
+	 * forcing it would just fail the write.
 	 */
 	if (psize >= metaslab_force_ganging &&
+	    psize > spa->spa_min_alloc &&
 	    metaslab_force_ganging_pct > 0 &&
 	    (random_in_range(100) < MIN(metaslab_force_ganging_pct, 100))) {
 		metaslab_trace_add(zal, NULL, NULL, psize, d, TRACE_FORCE_GANG,
@@ -5906,6 +5905,46 @@ metaslab_unalloc_dva(spa_t *spa, const dva_t *dva, uint64_t txg)
 	VERIFY0(P2PHASE(size, 1ULL << vd->vdev_ashift));
 	zfs_range_tree_add(msp->ms_allocatable, offset, size);
 	mutex_exit(&msp->ms_lock);
+}
+
+/*
+ * Give back part of an allocation made in a txg that has not synced yet,
+ * so that it can be allocated again in that txg.  Unlike
+ * metaslab_unalloc_dva(), this may be called in open context, while the
+ * syncing txg condenses the metaslab with ms_lock dropped; then the range
+ * is left allocated, B_FALSE is returned, and the caller must free it.
+ */
+boolean_t
+metaslab_unalloc_range(vdev_t *vd, uint64_t offset, uint64_t size,
+    uint64_t txg)
+{
+	ASSERT(vdev_is_concrete(vd));
+	ASSERT3U(spa_config_held(vd->vdev_spa, SCL_ALL, RW_READER), !=, 0);
+	VERIFY3U(offset >> vd->vdev_ms_shift, <, vd->vdev_ms_count);
+
+	metaslab_t *msp = vd->vdev_ms[offset >> vd->vdev_ms_shift];
+
+	mutex_enter(&msp->ms_lock);
+	if (msp->ms_condensing) {
+		mutex_exit(&msp->ms_lock);
+		return (B_FALSE);
+	}
+
+	/* Its pending allocations keep the metaslab loaded. */
+	ASSERT(msp->ms_loaded);
+	VERIFY3U(offset, >=, msp->ms_start);
+	VERIFY3U(offset + size, <=, msp->ms_start + msp->ms_size);
+	VERIFY0(P2PHASE(offset, 1ULL << vd->vdev_ashift));
+	VERIFY0(P2PHASE(size, 1ULL << vd->vdev_ashift));
+
+	zfs_range_tree_remove(msp->ms_allocating[txg & TXG_MASK],
+	    offset, size);
+	msp->ms_allocating_total -= size;
+	zfs_range_tree_add(msp->ms_allocatable, offset, size);
+	msp->ms_max_size = metaslab_largest_allocatable(msp);
+	mutex_exit(&msp->ms_lock);
+
+	return (B_TRUE);
 }
 
 /*
@@ -6582,9 +6621,6 @@ ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging, U64, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging_pct, UINT, ZMOD_RW,
 	"Percentage of large blocks that will be forced to be gang blocks");
-
-ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, verify_weight_delay_ms, UINT,
-	ZMOD_RW, "Delay weight verification of active metaslabs (testing)");
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, df_max_search, UINT, ZMOD_RW,
 	"Max distance (bytes) to search forward before using size tree");

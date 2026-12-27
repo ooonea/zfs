@@ -3,8 +3,9 @@
 ######################################################################
 # 3) install dependencies for compiling and loading
 #
-# qemu-3-deps-vm.sh [--poweroff] OS_NAME [FEDORA_VERSION]
+# qemu-3-deps-vm.sh [--mitigations] [--poweroff] OS_NAME [FEDORA_VERSION]
 #
+# --mitigations: Enable security mitigations in kernel (off by default)
 # --poweroff: Power off the VM after installing dependencies
 # OS_NAME: OS name (like 'fedora41')
 # FEDORA_VERSION: (optional) Experimental Fedora kernel version, like "6.14" to
@@ -28,9 +29,9 @@ function alpine() {
     linux-headers linux-pam-dev linux-tools linux-stable linux-stable-dev \
     lsscsi m4 make \
     nfs-utils openssl-dev parted pax procps py3-cffi py3-distlib py3-packaging \
-    py3-setuptools python3 python3-dev qemu-guest-agent rng-tools rsync samba \
-    samba-server sed strace sysstat tzdata util-linux util-linux-dev wget \
-    words xfsprogs xxhash zlib-dev pamtester@testing
+    py3-setuptools python3 python3-dev qemu-guest-agent quota-tools rng-tools \
+    rsync samba samba-server sed strace sysstat tzdata util-linux \
+    util-linux-dev wget wipefs words xfsprogs xxhash zlib-dev pamtester@testing
   echo "##[endgroup]"
 
   echo "##[group]Switch to eudev"
@@ -65,7 +66,7 @@ function archlinux() {
   sudo pacman -Sy --noconfirm base-devel bc cpio cryptsetup dhclient dkms \
     fakeroot fio gdb inetutils jq less linux linux-headers lsscsi nfs-utils \
     parted pax perf python-packaging python-setuptools qemu-guest-agent ksh \
-    samba strace sysstat rng-tools rsync wget xxhash
+    quota-tools samba strace sysstat rng-tools rsync wget xxhash
   echo "##[endgroup]"
 }
 
@@ -91,8 +92,8 @@ function debian() {
     libtool-bin libudev-dev linux-headers-$(uname -r) \
     lsscsi nfs-kernel-server pamtester parted python3 python3-all-dev \
     python3-cffi python3-dev python3-distlib python3-packaging \
-    python3-setuptools python3-sphinx qemu-guest-agent rng-tools rpm2cpio \
-    rsync samba strace sysstat watchdog wget xfslibs-dev xxhash
+    python3-setuptools python3-sphinx qemu-guest-agent quota rng-tools \
+    rpm2cpio rsync samba strace sysstat watchdog wget xfslibs-dev xxhash
   echo "##[endgroup]"
 }
 
@@ -135,7 +136,7 @@ function rhel() {
     ncompress libselinux-devel libtirpc-devel libtool libudev-devel \
     libuuid-devel lsscsi mdadm nfs-utils openssl-devel pam-devel pamtester \
     parted perf python3 python3-cffi python3-devel python3-packaging \
-    kernel-devel python3-setuptools qemu-guest-agent rng-tools rpcgen \
+    kernel-devel python3-setuptools qemu-guest-agent quota rng-tools rpcgen \
     rpm-build rsync samba strace sysstat systemd watchdog wget xfsprogs-devel \
     xxhash zlib-devel
 
@@ -170,6 +171,12 @@ function install_fedora_experimental_kernel {
   sudo dnf -y copr disable @kernel-vanilla/stable
   sudo dnf -y copr disable @kernel-vanilla/mainline
 }
+
+MITIGATIONS="off"
+if [ "$1" == "--mitigations" ] ; then
+        MITIGATIONS="on"
+        shift
+fi
 
 POWEROFF=""
 if [ "$1" == "--poweroff" ] ; then
@@ -252,10 +259,6 @@ case "$1" in
     sudo apt-get install -yq linux-tools-common
     sudo apt-get install -yq dh-sequence-dkms
 
-    # Replace sudo-rs with sudo for now because the Rust version
-    # does not support -E to preserve the entire environment
-    sudo update-alternatives --set sudo /usr/bin/sudo.ws
-
     echo "##[endgroup]"
     echo "##[group]Delete Ubuntu OpenZFS modules"
     for i in $(find /lib/modules -name zfs -type d); do sudo rm -rvf $i; done
@@ -286,8 +289,11 @@ case "$1" in
     for i in balloon blk console random scsi; do
       echo "virtio_${i}_load=\"YES\"" | sudo -E tee -a /boot/loader.conf
     done
-    echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
-    sudo -E mount /dev/fd
+    if ! awk '$1 !~ /^#/ && $2 == "/dev/fd" && $3 == "fdescfs" { found = 1 }
+        END { exit !found }' /etc/fstab; then
+      echo "fdescfs /dev/fd fdescfs rw 0 0" | sudo -E tee -a /etc/fstab
+    fi
+    sudo -E mount -a -t fdescfs
     sudo -E touch /etc/zfs/exports
     sudo -E sysrc mountd_flags="/etc/zfs/exports"
     echo '[global]' | sudo -E tee /usr/local/etc/smb4.conf >/dev/null
@@ -320,11 +326,28 @@ EOF
 esac
 echo "##[endgroup]"
 
+# Don't run any scheduled jobs in the test VMs, nothing here needs them.
+# They can break tests.  On FreeBSD, cron runs "periodic daily" at 03:01,
+# whose security checks run find(1) with every mounted ufs and zfs file
+# system as a root.  On FreeBSD 16, find opens all its root directories at
+# the start, so the test pools stay busy for the whole run (half a minute
+# or more) and "zpool export" fails.
+echo "##[group]Disable scheduled jobs"
+"$(dirname "${BASH_SOURCE[0]}")/qemu-no-jobs-vm.sh" disable
+echo "##[endgroup]"
+
 # Setup Kernel cmdline
 CMDLINE="console=tty0 console=ttyS0,115200n8"
 CMDLINE="$CMDLINE selinux=0"
 CMDLINE="$CMDLINE random.trust_cpu=on"
 CMDLINE="$CMDLINE no_timer_check"
+if [[ "$MITIGATIONS" == "off"  ]]; then
+  echo "Mitigations are off"
+  CMDLINE="$CMDLINE mitigations=off"
+else
+  echo "Mitigations are on"
+fi
+
 case "$1" in
   almalinux*|centos*|fedora*)
     GRUB_CFG="/boot/grub2/grub.cfg"

@@ -2201,6 +2201,11 @@ function is_pool_replacing #pool
 	zpool status "$1" | grep -qE 'replacing-[0-9]+'
 }
 
+function is_pool_suspended #pool
+{
+	[[ $(kstat_pool "$1" state) == "SUSPENDED" ]]
+}
+
 function wait_for_degraded
 {
 	typeset pool=$1
@@ -2338,6 +2343,10 @@ function create_sparse_files
 function delete_sparse_files
 {
 	rm -rf "$TESTDIR/sparse_files"
+	# Also remove $TESTDIR if create_sparse_files made it: an empty one
+	# that isn't a mount point.
+	rmdir "$TESTDIR" 2>/dev/null
+	return 0
 }
 
 function add_user_freebsd #<group_name> <user_name> <basedir>
@@ -3043,7 +3052,10 @@ function user_run
 	log_note "user: $user"
 	log_note "cmd: $*"
 
-	if ! sudo -Eu $user test -x $PATH ; then
+	typeset exported=$(typeset +x)
+	exported=${exported//$'\n'/,}
+
+	if ! sudo --preserve-env=$exported -u $user test -x $PATH ; then
 		log_note "-------------------------------------------------"
 		log_note "Warning: $user doesn't have permissions on $PATH"
 		log_note ""
@@ -3068,7 +3080,7 @@ function user_run
 	typeset out=$TEST_BASE_DIR/out
 	typeset err=$TEST_BASE_DIR/err
 
-	sudo -Eu $user \
+	sudo --preserve-env=$exported -u $user \
 	    env PATH="$PATH" ZTS_LOG_SUPPRESS_TIMESTAMP=1 \
 	    ksh <<<"$*" >$out 2>$err
 	typeset res=$?
@@ -3173,6 +3185,64 @@ function write_compressible
 		    --filesize="$megs" \
 		    "--filename_format='$fname.\$jobnum' >/dev/null"
 	fi
+}
+
+#
+# Skip the test unless the ZFS module has injection points ('zinject -n'),
+# which only debug builds and builds configured with --enable-inject-points
+# have.  The probe handler is for a pool that doesn't exist, which a point
+# handler may name, and is removed at once.
+#
+function verify_inject_points
+{
+	typeset id
+
+	id=$(zinject -q -n zts:probe -e io zts_inject_probe 2>/dev/null)
+	[[ $id == +([0-9]) ]] || \
+	    log_unsupported "this ZFS module has no injection points"
+	log_must zinject -c $id
+}
+
+#
+# Print field $2 (POINT, ACTION, MATCH or INJECT) of injection point handler
+# $1 (the ID printed by 'zinject -q -n'), from the listing 'zinject' prints,
+# or nothing if there is no such handler.
+#
+function inject_point_field # id field
+{
+	zinject | awk -v id="$1" -v f="$2" '
+	    $1 == "ID" && $3 == "POINT" {
+		for (i = 1; i <= NF; i++)
+			col[$i] = i
+		t = 1
+		next
+	    }
+	    /^$/ { t = 0 }
+	    t && $1 == id { print $col[f] }'
+}
+
+#
+# Wait up to $3 seconds (default 30) until injection point handler $1 has
+# acted at least $2 times (default 1).  For '-A pause', that many threads
+# have then reached the point and are held there.  'zinject -w' sleeps
+# until the next injection event, so this doesn't poll.
+#
+function wait_inject_point # id [count] [timeout]
+{
+	typeset id=$1
+	typeset -i want=${2:-1}
+	typeset -i deadline=$((SECONDS + ${3:-30}))
+	typeset state next n
+
+	state=$(zinject -w 0) || return 1
+	while ((SECONDS < deadline)); do
+		n=$(inject_point_field $id INJECT)
+		[[ -n $n ]] && ((n >= want)) && return 0
+		next=$(zinject -w $state -W 1000)
+		[[ $next == +([0-9]) ]] && state=$next
+	done
+	n=$(inject_point_field $id INJECT)
+	[[ -n $n ]] && ((n >= want))
 }
 
 function get_objnum
@@ -3285,6 +3355,19 @@ function wait_resilvered #pool timeout
                is_pool_resilvered $pool && break;
                sleep 1;
        done
+}
+
+# Number of bytes already copied by an expansion.
+function raidz_expand_reflowed # pool
+{
+	zpool status -jp "$1" | jq -r '.pools[].raidz_expand_stats.reflowed'
+}
+
+# Offset in the RAIDZ vdev address space of an exported pool.
+function raidz_expand_reflow_offset # pool devdir
+{
+	zdb -e -p "$2" -u "$1" | \
+	    awk '/raidz_reflow/ { sub("off=", "", $3); print $3 }'
 }
 
 # Wait for a raidz expansion to stop reflowing
@@ -3662,6 +3745,63 @@ function restore_tunable
 }
 
 #
+# Writing 0 (the default) to zfs_arc_max or zfs_arc_min does not change the
+# ARC's limits back, so restore_tunable alone does not undo a change to them.
+# save_arc_limits saves the tunables and the ARC's actual limits;
+# restore_arc_limits sets the actual limits back first, then the tunables.
+# If it cannot set the limits, it keeps them saved and returns the error.
+#
+function save_arc_limits
+{
+	save_tunable ARC_MAX
+	save_tunable ARC_MIN
+	# Like save_tunable, keep an earlier save that was never restored.
+	[[ -e $TEST_BASE_DIR/tunable-arc_c_max ]] ||
+	    kstat arcstats.c_max > $TEST_BASE_DIR/tunable-arc_c_max
+	[[ -e $TEST_BASE_DIR/tunable-arc_c_min ]] ||
+	    kstat arcstats.c_min > $TEST_BASE_DIR/tunable-arc_c_min
+}
+
+function restore_arc_limits
+{
+	if [[ -s $TEST_BASE_DIR/tunable-arc_c_min &&
+	    -s $TEST_BASE_DIR/tunable-arc_c_max ]]; then
+		set_arc_limits $(<$TEST_BASE_DIR/tunable-arc_c_min) \
+		    $(<$TEST_BASE_DIR/tunable-arc_c_max) || return $?
+	fi
+	rm -f $TEST_BASE_DIR/tunable-arc_c_max $TEST_BASE_DIR/tunable-arc_c_min
+	# The ARC can reject writing back a maximum equal to its minimum,
+	# so write back only a tunable that changed.
+	typeset t
+	for t in ARC_MAX ARC_MIN; do
+		if [[ -e $TEST_BASE_DIR/tunable-$t &&
+		    $(<$TEST_BASE_DIR/tunable-$t) == $(get_tunable $t) ]]; then
+			rm $TEST_BASE_DIR/tunable-$t
+		else
+			restore_tunable $t || return $?
+		fi
+	done
+}
+
+#
+# Set the ARC's minimum and maximum size to $1 and $2, where $1 <= $2.  The
+# ARC rejects or ignores a maximum at or below its current minimum and a
+# minimum above its current maximum, so set the maximum first, after lowering
+# the minimum out of its way if needed.
+#
+function set_arc_limits
+{
+	typeset min=$1
+	typeset max=$2
+
+	if (( max <= $(kstat arcstats.c_min) )); then
+		# The smallest minimum the ARC accepts (2 << SPA_MAXBLOCKSHIFT)
+		set_tunable64 ARC_MIN $((32 * 1024 * 1024)) || return $?
+	fi
+	set_tunable64 ARC_MAX $max && set_tunable64 ARC_MIN $min
+}
+
+#
 # Get a global system tunable
 #
 # $1 tunable name (use a NAME defined in tunables.cfg)
@@ -3890,7 +4030,7 @@ function get_xattr # name path
 		getextattr -qq user "${name}" "${path}"
 		;;
 	*)
-		attr -qg "${name}" "${path}"
+		xattrutil -p user get "${path}" "${name}"
 		;;
 	esac
 }
@@ -3906,7 +4046,7 @@ function set_xattr # name value path
 		setextattr user "${name}" "${value}" "${path}"
 		;;
 	*)
-		attr -qs "${name}" -V "${value}" "${path}"
+		xattrutil -p user set "${path}" "${name}"="${value}"
 		;;
 	esac
 }
@@ -3921,7 +4061,7 @@ function set_xattr_stdin # name value
 		setextattr -i user "${name}" "${path}"
 		;;
 	*)
-		attr -qs "${name}" "${path}"
+		xattrutil -p user set "${path}" "${name}"
 		;;
 	esac
 }
@@ -3936,7 +4076,7 @@ function rm_xattr # name path
 		rmextattr -q user "${name}" "${path}"
 		;;
 	*)
-		attr -qr "${name}" "${path}"
+		xattrutil -p user remove "${path}" "${name}"
 		;;
 	esac
 }
@@ -3950,7 +4090,7 @@ function ls_xattr # path
 		lsextattr -qq user "${path}"
 		;;
 	*)
-		attr -ql "${path}"
+		xattrutil -p user list "${path}"
 		;;
 	esac
 }
@@ -4027,6 +4167,39 @@ function arcstat_quiescence_echo # stat
 {
 	typeset stat=$1
 	arcstat_quiescence $stat 1
+}
+
+#
+# Return 0 if the process <pid> is still running, 1 otherwise.  A zombie
+# that has not been reaped yet counts as running.
+#
+function is_process_running #pid
+{
+	kill -0 $1 2>/dev/null
+}
+
+#
+# Return 0 if the process <pid> has exited, 1 otherwise.
+#
+function is_process_exited #pid
+{
+	! kill -0 $1 2>/dev/null
+}
+
+#
+# Run <command> with its arguments once a second until it succeeds, for up to
+# <seconds> seconds, checking once more at the end.  Return 0 if it succeeded,
+# 1 if it never did.
+#
+function wait_for #seconds command [args ...]
+{
+	typeset -i tries=$1
+	shift
+	until "$@"; do
+		((tries-- > 0)) || return 1
+		sleep 1
+	done
+	return 0
 }
 
 #

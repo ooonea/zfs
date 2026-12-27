@@ -28,6 +28,7 @@
 #include <sys/zfs_vfsops.h>
 #include <sys/zfs_vnops.h>
 #include <sys/zfs_project.h>
+#include <linux/mm_compat.h>
 #include <linux/pagemap_compat.h>
 #include <linux/fadvise.h>
 #ifdef HAVE_VFS_FILEMAP_DIRTY_FOLIO
@@ -557,6 +558,7 @@ zpl_readpage(struct file *filp, struct page *pp)
 }
 #endif
 
+#ifdef HAVE_VFS_READPAGES
 static int
 zpl_readpage_filler(void *data, struct page *pp)
 {
@@ -569,7 +571,6 @@ zpl_readpage_filler(void *data, struct page *pp)
  * paging.  For simplicity, the code relies on read_cache_pages() to
  * correctly lock each page for IO and call zpl_readpage().
  */
-#ifdef HAVE_VFS_READPAGES
 static int
 zpl_readpages(struct file *filp, struct address_space *mapping,
     struct list_head *pages, unsigned nr_pages)
@@ -580,16 +581,9 @@ zpl_readpages(struct file *filp, struct address_space *mapping,
 static void
 zpl_readahead(struct readahead_control *ractl)
 {
-	struct page *page;
-
-	while ((page = readahead_page(ractl)) != NULL) {
-		int ret;
-
-		ret = zpl_readpage_filler(NULL, page);
-		put_page(page);
-		if (ret)
-			break;
-	}
+	fstrans_cookie_t cookie = spl_fstrans_mark();
+	zfs_getpages(ractl->mapping->host, ractl);
+	spl_fstrans_unmark(cookie);
 }
 #endif
 
@@ -604,8 +598,9 @@ zpl_putpage(struct page *pp, struct writeback_control *wbc, void *data)
 	ASSERT(!PageWriteback(pp));
 
 	cookie = spl_fstrans_mark();
-	ret = zfs_putpage(pp->mapping->host, pp, wbc, *for_sync);
+	ret = -zfs_putpage(pp->mapping->host, pp, wbc, *for_sync);
 	spl_fstrans_unmark(cookie);
+	ASSERT3S(ret, <=, 0);
 
 	return (ret);
 }
@@ -1294,7 +1289,6 @@ zpl_ioctl_rewrite(struct file *filp, void __user *arg)
 	return (err);
 }
 
-#ifndef HAVE_SUPER_SET_UUID
 /*
  * Linux 6.9 added FS_IOC_GETFSUUID, together with super_set_uuid(), and
  * serves the ioctl in the VFS, from sb->s_uuid, before it calls the
@@ -1302,6 +1296,11 @@ zpl_ioctl_rewrite(struct file *filp, void __user *arg)
  * ioctl itself, from the same field, which zfs_domount() sets, unless
  * the field is null (zfs_sb_uuid=0).  The headers of those kernels do
  * not have the definitions, so supply them here.
+ *
+ * super_set_uuid() alone does not mean the VFS serves the ioctl: stable
+ * kernels (6.6.y, and Ubuntu 24.04's 6.8.0-150 and later) backported
+ * super_set_uuid() without the VFS handler.  So keep the handler on all
+ * kernels.  Where the VFS serves the ioctl, it is never called.
  *
  * The handler covers the files and directories of the filesystem.  The
  * .zfs control directory has its own file operations without an ioctl
@@ -1334,7 +1333,6 @@ zpl_ioctl_getfsuuid(struct file *filp, void __user *arg)
 
 	return (0);
 }
-#endif /* !HAVE_SUPER_SET_UUID */
 
 static long
 zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
@@ -1342,10 +1340,8 @@ zpl_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	switch (cmd) {
 	case FS_IOC_GETVERSION:
 		return (zpl_ioctl_getversion(filp, (void *)arg));
-#ifndef HAVE_SUPER_SET_UUID
 	case FS_IOC_GETFSUUID:
 		return (zpl_ioctl_getfsuuid(filp, (void *)arg));
-#endif
 	case FS_IOC_GETFLAGS:
 		return (zpl_ioctl_getflags(filp, (void *)arg));
 	case FS_IOC_SETFLAGS:
@@ -1379,11 +1375,19 @@ zpl_compat_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
 	case FS_IOC32_SETFLAGS:
 		cmd = FS_IOC_SETFLAGS;
 		break;
-#ifndef HAVE_SUPER_SET_UUID
+	/*
+	 * Since Linux 5.13 the compat ioctl system call turns
+	 * FS_IOC32_[GS]ETFLAGS into FS_IOC_[GS]ETFLAGS itself, before it
+	 * calls this handler.  The handlers copy 32 bits either way.
+	 */
+	case FS_IOC_GETFLAGS:
+	case FS_IOC_SETFLAGS:
+	/* struct fsxattr has the same layout in 32-bit and 64-bit mode. */
+	case ZFS_IOC_FSGETXATTR:
+	case ZFS_IOC_FSSETXATTR:
 	case FS_IOC_GETFSUUID:
 		/* The ioctl is the same in 32-bit and 64-bit mode. */
 		break;
-#endif
 	default:
 		return (-ENOTTY);
 	}

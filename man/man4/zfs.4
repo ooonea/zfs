@@ -16,7 +16,7 @@
 .\" Copyright (c) 2026, Mateusz Piotrowski <0mp@FreeBSD.org>
 .\" Copyright (c) 2026, TrueNAS.
 .\"
-.Dd September 9, 2026
+.Dd December 22, 2026
 .Dt ZFS 4
 .Os
 .
@@ -286,21 +286,15 @@ faster metaslab groups, but if not, try to evenly distribute the allocations.
 .
 .It Sy metaslab_force_ganging Ns = Ns Sy 16777217 Ns B Po 16 MiB + 1 B Pc Pq u64
 Make some blocks above a certain size be gang blocks.
+Blocks at or below the pool's minimum allocation size
+.Pq 2^ashift bytes for most vdevs
+are never forced, since they can't be ganged.
 This option is used by the test suite to facilitate testing.
 .
 .It Sy metaslab_force_ganging_pct Ns = Ns Sy 3 Ns % Pq uint
 For blocks that could be forced to be a gang block (due to
 .Sy metaslab_force_ganging ) ,
 force this many of them to be gang blocks.
-.
-.It Sy metaslab_verify_weight_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
-When non-zero and
-.Sy zfs_flags
-includes
-.Sy ZFS_DEBUG_METASLAB_VERIFY ,
-delay the verification of an active metaslab's weight during a log space map
-flush by this many milliseconds.
-This option is used by the test suite to trigger race conditions.
 .
 .It Sy brt_zap_prefetch Ns = Ns Sy 1 Ns | Ns 0 Pq int
 Controls prefetching BRT records for blocks which are going to be cloned.
@@ -750,6 +744,8 @@ Physical ashift for file-based devices.
 .
 .It Sy vdev_anyraid_min_tile_size Ns = Ns Sy 16 GiB Pq u64
 Minimum size of the tiles that anyraid will use to do its mapping.
+Tile sizes are powers of two, so a value that is not one is rounded up to the
+next power of two.
 Smaller tile sizes let data be spread more evenly across devices, and makes
 smaller devices use more of their capacity.
 Larger tile sizes allow for larger disks to be used in the future, since a given
@@ -782,6 +778,9 @@ size.
 Sizes higher than 128KiB will be clamped to 128KiB unless the
 .Sy large_microzap
 feature is enabled.
+.
+.It Sy zap_tiny_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
+Allow promotion of MicroZAP directories to TinyZAP.
 .
 .It Sy zap_shrink_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
 If set, adjacent empty ZAP blocks will be collapsed, reducing disk space.
@@ -2013,6 +2012,12 @@ and reused if the run is suspended and later resumed.
 .It Sy zfs_initialize_chunk_size Ns = Ns Sy 1048576 Ns B Po 1 MiB Pc Pq u64
 Size of writes used by
 .Xr zpool-initialize 8 .
+Each device's initialization thread samples this value when it starts,
+including when initialization is resumed.
+The effective size is clamped to the range from the top-level vdev's sector
+size (2^ashift bytes) to 16 MiB and rounded down to a multiple of that sector
+size.
+Changes do not affect threads that are already running.
 This option is used by the test suite.
 .
 .It Sy zfs_livelist_max_entries Ns = Ns Sy 500000 Po 5*10^5 Pc Pq u64
@@ -2303,10 +2308,15 @@ If an indirect split block contains more than this many possible unique
 combinations when being reconstructed, consider it too computationally
 expensive to check them all.
 Instead, try at most this many randomly selected
-combinations each time the block is accessed.
+combinations in each attempt to reconstruct the block.
 This allows all segment copies to participate fairly
 in the reconstruction when all combinations
 cannot be checked and prevents repeated use of one bad copy.
+In either case, first try the combinations in which the segments on each
+top-level vdev all come from the same device of that vdev.
+These find the block whenever each top-level vdev has a device that holds all
+of its segments intact, provided that there are no more than this many such
+combinations.
 .
 .It Sy zfs_recover Ns = Ns Sy 0 Ns | Ns 1 Pq int
 Set to attempt to recover from fatal errors.
@@ -2537,6 +2547,18 @@ If there is an error during healing, the healing receive is not
 terminated instead it moves on to the next record.
 .El
 .
+.It Sy zfs_recv_check_free_range_n Ns = Ns Sy 512 Pq int
+When an incremental receive meets a file whose block size differs from
+the stream's, it looks ahead at most this many records to see whether the
+stream rewrites or frees the whole file.
+If it does, the file takes the stream's block size; otherwise it keeps its
+own block size, rounded up to a power of 2 if needed.
+.
+.It Sy zfs_recv_check_free_range_b Ns = Ns Sy 67108864 Ns B Po 64 MiB Pc Pq u64
+The same as
+.Sy zfs_recv_check_free_range_n ,
+but the look ahead also stops after this many bytes of records.
+.
 .It Sy zfs_override_estimate_recordsize Ns = Ns Sy 0 Ns | Ns 1 Pq uint
 Setting this variable overrides the default logic for estimating block
 sizes when doing a
@@ -2612,6 +2634,24 @@ Note: This currently only works with RAID-Z and dRAID.
 Maximum size of TRIM command.
 Larger ranges will be split into chunks no larger than this value before
 issuing.
+.
+.It Sy zfs_trim_align_shift Ns = Ns Sy 0 Pq uint
+When non-zero, round the start of each TRIM up and its end down to a multiple
+of
+.Sy 2^zfs_trim_align_shift
+bytes, and skip ranges that become empty, so only whole aligned blocks are
+trimmed.
+Offsets are those of the leaf vdev, so a partition must be aligned too.
+This is a workaround for drives that report 512-byte sectors but mishandle
+a TRIM covering part of a larger internal page, when used with
+.Sy ashift Ns = Ns Sy 9 :
+.Sy 12
+trims only whole 4 KiB pages.
+It has no effect on vdevs whose
+.Sy ashift
+is at least this value; creating such pools with
+.Sy ashift Ns = Ns Sy 12
+is the better fix.
 .
 .It Sy zfs_trim_extent_bytes_min Ns = Ns Sy 32768 Ns B Po 32 KiB Pc Pq uint
 Minimum size of TRIM commands.

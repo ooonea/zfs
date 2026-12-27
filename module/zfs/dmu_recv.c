@@ -21,6 +21,7 @@
  * Copyright (c) 2019 Datto Inc.
  * Copyright (c) 2022 Axcient.
  * Copyright (c) 2025, Rob Norris <robn@despairlabs.com>
+ * Copyright (c) 2026, Hewlett Packard Enterprise Development LP.
  */
 
 #include <sys/arc.h>
@@ -657,6 +658,13 @@ recv_begin_check_feature_flags_impl(uint64_t featureflags, spa_t *spa)
 	 */
 	if ((featureflags & DMU_BACKUP_FEATURE_LONGNAME) &&
 	    !spa_feature_is_enabled(spa, SPA_FEATURE_LONGNAME))
+		return (SET_ERROR(ENOTSUP));
+
+	/*
+	 * If the TINYZAP is not enabled on the target, fail that request.
+	 */
+	if ((featureflags & DMU_BACKUP_FEATURE_TINYZAP) &&
+	    !spa_feature_is_enabled(spa, SPA_FEATURE_TINYZAP))
 		return (SET_ERROR(ENOTSUP));
 
 	return (0);
@@ -1938,6 +1946,42 @@ recv_check_compress_feature(uint8_t compress, uint64_t featureflags,
 }
 
 /*
+ * Check the compression type of a DRR_WRITE or DRR_SPILL payload that is
+ * written to disk as-is: a compressed DRR_WRITE, or a raw DRR_WRITE or
+ * DRR_SPILL.  The record's type becomes the new block pointer's
+ * compression, so it must be one the read path can decode.  The sender
+ * copies it from BP_GET_COMPRESS(), and zio_write_compress() stores only
+ * ZIO_COMPRESS_OFF or an algorithm with a decompressor there: INHERIT and
+ * ON are property values, and EMPTY becomes OFF or a hole.  An OFF block
+ * holds the logical block itself, so its payload size is the logical size;
+ * a smaller one would leave reads of the block running past the end of the
+ * payload.  Raw records carry OFF for uncompressed blocks.  A compressed
+ * (non-raw) DRR_WRITE never does: dump_write() sets the compression fields
+ * only for blocks that are compressed, so off_ok is B_FALSE for those.
+ */
+static int
+recv_check_payload_compress(uint8_t compress, boolean_t off_ok,
+    uint64_t lsize, uint64_t psize, char *errbuf, size_t errbuflen,
+    const char *what)
+{
+	if (compress >= ZIO_COMPRESS_FUNCTIONS ||
+	    (zio_compress_table[compress].ci_decompress == NULL &&
+	    (compress != ZIO_COMPRESS_OFF || !off_ok))) {
+		return (recv_check_fail(EINVAL, errbuf, errbuflen,
+		    "%s has invalid compression type %u", what, compress));
+	}
+
+	if (compress == ZIO_COMPRESS_OFF && psize != lsize) {
+		return (recv_check_fail(EINVAL, errbuf, errbuflen,
+		    "%s payload size %llu must equal logical size %llu "
+		    "when compression is off", what, (u_longlong_t)psize,
+		    (u_longlong_t)lsize));
+	}
+
+	return (0);
+}
+
+/*
  * Publish a stream rejection reason on the receive errors nvlist.
  * Called only from the reader thread (receive_read_record): the writer
  * thread shares no lock with the reader, so it must not mutate this nvlist.
@@ -2459,12 +2503,12 @@ recv_check_drr_spill(const struct drr_spill *drrs, spa_t *spa, boolean_t raw,
 	}
 
 	if (drrs->drr_compressed_size != 0) {
-		/* compression type must be within ZIO_COMPRESS_FUNCTIONS */
-		if (drrs->drr_compressiontype >= ZIO_COMPRESS_FUNCTIONS) {
-			return (recv_check_fail(EINVAL, errbuf, errbuflen,
-			    "DRR_SPILL has invalid compression type %u",
-			    drrs->drr_compressiontype));
-		}
+		/* compression type must be OFF or have a decompressor */
+		err = recv_check_payload_compress(drrs->drr_compressiontype,
+		    B_TRUE, drrs->drr_length, drrs->drr_compressed_size,
+		    errbuf, errbuflen, "DRR_SPILL");
+		if (err != 0)
+			return (err);
 
 		err = recv_check_compress_feature(drrs->drr_compressiontype,
 		    featureflags, errbuf, errbuflen, "DRR_SPILL");
@@ -2547,11 +2591,12 @@ recv_check_drr_write(const struct drr_write *drrw, spa_t *spa, boolean_t raw,
 			    "raw streams"));
 		}
 
-		if (drrw->drr_compressiontype >= ZIO_COMPRESS_FUNCTIONS) {
-			return (recv_check_fail(EINVAL, errbuf, errbuflen,
-			    "DRR_WRITE has invalid compression type %u",
-			    drrw->drr_compressiontype));
-		}
+		/* compression type must be OFF or have a decompressor */
+		err = recv_check_payload_compress(drrw->drr_compressiontype,
+		    B_TRUE, drrw->drr_logical_size, drrw->drr_compressed_size,
+		    errbuf, errbuflen, "DRR_WRITE");
+		if (err != 0)
+			return (err);
 
 		err = recv_check_compress_feature(drrw->drr_compressiontype,
 		    featureflags, errbuf, errbuflen, "DRR_WRITE");
@@ -2572,12 +2617,12 @@ recv_check_drr_write(const struct drr_write *drrw, spa_t *spa, boolean_t raw,
 			    "DMU_BACKUP_FEATURE_COMPRESSED"));
 		}
 
-		/* compression type must be within ZIO_COMPRESS_FUNCTIONS */
-		if (drrw->drr_compressiontype >= ZIO_COMPRESS_FUNCTIONS) {
-			return (recv_check_fail(EINVAL, errbuf, errbuflen,
-			    "DRR_WRITE has invalid compression type %u",
-			    drrw->drr_compressiontype));
-		}
+		/* compression type must have a decompressor */
+		err = recv_check_payload_compress(drrw->drr_compressiontype,
+		    B_FALSE, drrw->drr_logical_size, drrw->drr_compressed_size,
+		    errbuf, errbuflen, "DRR_WRITE");
+		if (err != 0)
+			return (err);
 
 		err = recv_check_compress_feature(drrw->drr_compressiontype,
 		    featureflags, errbuf, errbuflen, "DRR_WRITE");
@@ -3148,9 +3193,141 @@ receive_defer_check(struct receive_writer_arg *rwa,
 	return (0);
 }
 
+typedef struct check_free_range_arg {
+	uint64_t object;
+	uint64_t max_offset;
+	uint64_t offset;
+} check_free_range_arg_t;
+
+static boolean_t
+check_free_range_cb(void *data, void *arg)
+{
+	check_free_range_arg_t *cfarg = (check_free_range_arg_t *)arg;
+	struct receive_record_arg *rrd = data;
+	boolean_t ret = B_TRUE;
+	uint64_t offset = 0, length = 0;
+
+	if (rrd->eos_marker)
+		return (B_FALSE);
+
+	/* Check all records that would modify current object */
+	switch (rrd->header.drr_type) {
+	case DRR_WRITE:
+	{
+		struct drr_write *drrw = &rrd->header.drr_u.drr_write;
+		if (drrw->drr_object != cfarg->object)
+			return (B_FALSE);
+		offset = drrw->drr_offset;
+		length = drrw->drr_logical_size;
+		break;
+	}
+	case DRR_WRITE_EMBEDDED:
+	{
+		struct drr_write_embedded *drrwe =
+		    &rrd->header.drr_u.drr_write_embedded;
+		if (drrwe->drr_object != cfarg->object)
+			return (B_FALSE);
+		offset = drrwe->drr_offset;
+		length = drrwe->drr_length;
+		break;
+	}
+	case DRR_FREE:
+	{
+		struct drr_free *drrf = &rrd->header.drr_u.drr_free;
+		if (drrf->drr_object != cfarg->object)
+			return (B_FALSE);
+		offset = drrf->drr_offset;
+		length = drrf->drr_length;
+		break;
+	}
+	case DRR_REDACT:
+	{
+		struct drr_redact *drrr = &rrd->header.drr_u.drr_redact;
+		if (drrr->drr_object != cfarg->object)
+			return (B_FALSE);
+		offset = drrr->drr_offset;
+		length = drrr->drr_length;
+		break;
+	}
+	case DRR_SPILL:
+	{
+		struct drr_spill *drrs = &rrd->header.drr_u.drr_spill;
+		if (drrs->drr_object != cfarg->object)
+			return (B_FALSE);
+		return (B_TRUE);
+	}
+	default:
+		/* Anything else means we are done with the object */
+		return (B_FALSE);
+	}
+
+	if (length == DMU_OBJECT_END) {
+		/*
+		 * Everthing is freed after offset. Note this always happens
+		 * after OBJECT, so this doesn't indicate a gap even if offset
+		 * is larger than cfarg->offset.
+		 */
+		cfarg->max_offset = MIN(offset, cfarg->max_offset);
+	} else if (offset > cfarg->offset) {
+		/* We encounter a gap */
+		ret = B_FALSE;
+	} else {
+		cfarg->offset = MAX(cfarg->offset, offset + length);
+	}
+
+	/* If everything is covered, we can exit */
+	if (cfarg->offset >= cfarg->max_offset)
+		ret = B_FALSE;
+
+	return (ret);
+}
+
+static int zfs_recv_check_free_range_n = 512;
+static uint64_t zfs_recv_check_free_range_b = 64 * 1024 * 1024;
+
+/*
+ * Check if following receive records will overwrite/free everthing under
+ * max_offset.
+ */
+static boolean_t
+check_free_range(struct receive_writer_arg *rwa, uint64_t object,
+    uint64_t max_offset)
+{
+	/*
+	 * If we are in defer pass, then we already checked and truncated all
+	 * truncatable objects, so we just return B_FALSE here. As the rwa->q
+	 * has already been consumed.
+	 */
+	if (rwa->defer_replaying)
+		return (B_FALSE);
+
+	if (max_offset == 0)
+		return (B_TRUE);
+
+	/*
+	 * Assuming records are in-order, when ever we encounter a record
+	 * starting from offset, we can moving offset to the end of record
+	 * until we hit max_offset, in which case we know everything is
+	 * covered. However, if we encounter a record starting after offset,
+	 * that means we have a gap not covered.
+	 *
+	 * We limit the number and total size of records to check according to
+	 * zfs_recv_check_free_range_{n,b}. If it's not fully covered before
+	 * we reach the limit, we will return false.
+	 */
+	check_free_range_arg_t cfarg = {
+		.object = object,
+		.max_offset = max_offset,
+		.offset = 0,
+	};
+	bqueue_peek_into(&rwa->q, check_free_range_cb, &cfarg,
+	    zfs_recv_check_free_range_n, zfs_recv_check_free_range_b);
+	return (cfarg.offset >= cfarg.max_offset);
+}
+
 static int
 receive_handle_existing_object(struct receive_writer_arg *rwa,
-    const struct drr_object *drro, const dmu_object_info_t *doi,
+    const struct drr_object *drro, dmu_object_info_t *doi,
     const void *bonus_data,
     uint64_t *object_to_hold, uint32_t *new_blksz, boolean_t *deferp)
 {
@@ -3161,6 +3338,7 @@ receive_handle_existing_object(struct receive_writer_arg *rwa,
 	int nblkptr = deduce_nblkptr(drro->drr_bonustype,
 	    drro->drr_bonuslen, dn_slots);
 	boolean_t do_free_range = B_FALSE;
+	boolean_t do_grow_blksz = B_FALSE;
 	int err;
 
 	*object_to_hold = drro->drr_object;
@@ -3253,20 +3431,6 @@ receive_handle_existing_object(struct receive_writer_arg *rwa,
 			 * only increasing.
 			 */
 			do_free_range = B_TRUE;
-		} else if (doi->doi_max_offset <=
-		    doi->doi_data_block_size) {
-			/*
-			 * There is only one block.  We can free it,
-			 * because its contents will be replaced by a
-			 * WRITE record.  This can not be the no-L ->
-			 * -L case, because the no-L case would have
-			 * resulted in multiple blocks.  If we
-			 * supported -L -> no-L, it would not be safe
-			 * to free the file's contents.  Fortunately,
-			 * that is not allowed (see
-			 * recv_check_large_blocks()).
-			 */
-			do_free_range = B_TRUE;
 		} else {
 			boolean_t is_same_gen;
 			err = receive_object_is_same_generation(rwa->os,
@@ -3275,30 +3439,52 @@ receive_handle_existing_object(struct receive_writer_arg *rwa,
 			if (err != 0)
 				return (SET_ERROR(EINVAL));
 
-			if (is_same_gen) {
-				/*
-				 * This is the same logical file, and
-				 * the block size must be increasing.
-				 * It could only decrease if
-				 * --large-block was changed to be
-				 * off, which is checked in
-				 * recv_check_large_blocks().
-				 */
-				if (drro->drr_blksz <=
-				    doi->doi_data_block_size)
-					return (SET_ERROR(EINVAL));
-				/*
-				 * We keep the existing blocksize and
-				 * contents.
-				 */
-				*new_blksz =
-				    doi->doi_data_block_size;
-			} else {
+			if (!is_same_gen) {
 				do_free_range = B_TRUE;
+				goto skip;
+			}
+			/*
+			 * If same gen, we try to do free range and take on
+			 * the new blksz. However we need to check if it's
+			 * safe to do so first by checking if everthing in the
+			 * file will be overwritten in the following records.
+			 * We limit the number of records to check per file so
+			 * we don't end up spending too much time in case the
+			 * file is large.
+			 *
+			 * We need to do this because after the previous fix
+			 * for -L that introduced this function, we can end up
+			 * with same file having different block size if two
+			 * sides have different recordsize setting.
+			 */
+			do_free_range = check_free_range(rwa, drro->drr_object,
+			    doi->doi_max_offset);
+
+			if (!do_free_range) {
+				*new_blksz = doi->doi_data_block_size;
+				/*
+				 * If we only have one block and source blksz
+				 * is larger, we can just take on the source
+				 * blksz.
+				 *
+				 * Otherwise, if our blksz isn't power of 2,
+				 * which must be single block, in the case
+				 * where WRITE grows beyond current blksz,
+				 * we must grow our blksz. Grow to the next
+				 * power of 2.
+				 */
+				if (doi->doi_max_offset <= *new_blksz &&
+				    drro->drr_blksz > *new_blksz) {
+					*new_blksz = drro->drr_blksz;
+					do_grow_blksz = B_TRUE;
+				} else if (!ISP2(*new_blksz)) {
+					*new_blksz = 1 << highbit64(*new_blksz);
+					do_grow_blksz = B_TRUE;
+				}
 			}
 		}
 	}
-
+skip:
 	/* nblkptr can only decrease if the object was reallocated */
 	if (nblkptr < doi->doi_nblkptr)
 		do_free_range = B_TRUE;
@@ -3325,6 +3511,26 @@ receive_handle_existing_object(struct receive_writer_arg *rwa,
 		err = dmu_free_long_range(rwa->os, drro->drr_object,
 		    0, DMU_OBJECT_END);
 		if (err != 0)
+			return (SET_ERROR(EINVAL));
+	} else if (do_grow_blksz) {
+		dmu_tx_t *tx = dmu_tx_create(rwa->os);
+		dmu_tx_hold_bonus(tx, drro->drr_object);
+		dmu_tx_hold_write(tx, drro->drr_object, 0, *new_blksz);
+		err = dmu_tx_assign(tx, DMU_TX_WAIT);
+		if (err != 0) {
+			dmu_tx_abort(tx);
+			return (err);
+		}
+		err = dmu_object_set_blocksize(rwa->os, drro->drr_object,
+		    *new_blksz, 0, tx);
+		dmu_tx_commit(tx);
+		if (err != 0)
+			return (err);
+		/* Refresh doi */
+		err = dmu_object_info(rwa->os, drro->drr_object, doi);
+		if (err != 0)
+			return (err);
+		if (doi->doi_data_block_size != *new_blksz)
 			return (SET_ERROR(EINVAL));
 	}
 
@@ -3814,20 +4020,10 @@ flush_write_batch_impl(struct receive_writer_arg *rwa)
 
 		if (drrw->drr_logical_size != dn->dn_datablksz) {
 			/*
-			 * The WRITE record size does not match the
-			 * object's block size.  This happens when the
-			 * record is larger than the block size (an
-			 * incremental large-block stream received into a
-			 * dataset that previously did a non-large-block
-			 * receive), and also when it is a smaller trailing
-			 * chunk from splitting a large block for a stream
-			 * sent without large blocks: a single-block object
-			 * can have a non-power-of-2 block size, so its final
-			 * SPA_OLD_MAXBLOCKSIZE-sized chunk may be shorter
-			 * than the block size.  Either way a lightweight
-			 * write is not possible (those must cover exactly
-			 * one block), so we decompress the data (if
-			 * compressed) and do a normal dmu_write().
+			 * The WRITE record is different than the object's block
+			 * size.  Lightweight writes must be exactly one block,
+			 * so we need to decompress the data (if compressed) and
+			 * do a normal dmu_write().
 			 */
 			if (DRR_WRITE_COMPRESSED(drrw)) {
 				abd_t *decomp_abd =
@@ -4521,6 +4717,16 @@ receive_read_record(dmu_recv_cookie_t *drc)
 		    errbuf, sizeof (errbuf));
 
 		if (err != 0) {
+			recv_report_stream_error(drc->drc_errors, errbuf);
+			return (err);
+		}
+
+		/* a non-raw receive encrypts the blocks with our own suite */
+		if (!drc->drc_raw && drro->drr_blksz > drc->drc_max_blksz) {
+			err = recv_check_fail(ERANGE, errbuf, sizeof (errbuf),
+			    "DRR_OBJECT block size %u is more than the "
+			    "destination's encryption allows; send without -L",
+			    drro->drr_blksz);
 			recv_report_stream_error(drc->drc_errors, errbuf);
 			return (err);
 		}
@@ -5232,6 +5438,17 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 	    (drc->drc_featureflags & DMU_BACKUP_FEATURE_EMBED_DATA));
 
 	/*
+	 * The objset was obtained in syncing context, so its MACs haven't
+	 * been checked. A non-raw receive writes the objset with new MACs,
+	 * so check them now. A corrective receive doesn't write the objset.
+	 */
+	if (drc->drc_os->os_encrypted && !drc->drc_raw && !drc->drc_heal) {
+		err = dmu_objset_authenticate(drc->drc_os);
+		if (err != 0)
+			goto out;
+	}
+
+	/*
 	 * Set this before the key payload creates a new dataset's objset,
 	 * so that user accounting is never enabled for it.
 	 */
@@ -5271,6 +5488,14 @@ dmu_recv_stream(dmu_recv_cookie_t *drc, offset_t *voffp)
 		if (!drc->drc_newfs)
 			drc->drc_keynvl = fnvlist_dup(keynvl);
 	}
+
+	/*
+	 * Read the destination's suite once, from its crypto key object, so
+	 * that the check in receive_read_record() needs no loaded key.
+	 */
+	dsl_pool_config_enter(drc->drc_ds->ds_dir->dd_pool, FTAG);
+	drc->drc_max_blksz = dsl_dataset_max_blksz(drc->drc_ds);
+	dsl_pool_config_exit(drc->drc_ds->ds_dir->dd_pool, FTAG);
 
 	if (drc->drc_featureflags & DMU_BACKUP_FEATURE_RESUMING) {
 		err = resume_check(drc, drc->drc_begin_nvl,
@@ -5783,3 +6008,11 @@ ZFS_MODULE_PARAM(zfs_recv, zfs_recv_, defer_batch_size, UINT, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_recv, zfs_recv_, best_effort_corrective, INT, ZMOD_RW,
 	"Ignore errors during corrective receive");
+
+ZFS_MODULE_PARAM(zfs_recv, zfs_recv_, check_free_range_n, INT, ZMOD_RW,
+	"Maximum number of recv records to look ahead to decide whether "
+	"we can truncate when block size mismatch");
+
+ZFS_MODULE_PARAM(zfs_recv, zfs_recv_, check_free_range_b, U64, ZMOD_RW,
+	"Maximum bytes of recv records to look ahead to decide whether "
+	"we can truncate when block size mismatch");

@@ -31,14 +31,14 @@ jobs:
     - uses: actions/checkout@v6
       with:
         ref: ${{ github.event.pull_request.head.sha }}
-    - name: Find completed fork job
+    - name: Find completed job
       id: reuse
       env:
         GH_TOKEN: ${{ github.token }}
       run: |
         jobs=$(python3 .github/workflows/scripts/reuse-ci.py zloop)
         echo "url=$(jq -r '.zloop // ""' <<< "$jobs")" >> "$GITHUB_OUTPUT"
-    - name: Reuse successful fork job
+    - name: Reuse successful job
       if: steps.reuse.outputs.url != ''
       env:
         REUSED_JOB: ${{ steps.reuse.outputs.url }}
@@ -76,7 +76,13 @@ jobs:
       run: |
         sudo truncate -s 256G /mnt/vdev
         sudo zpool create cipool -m $WORK_DIR -O compression=on -o autotrim=on /mnt/vdev
-        sudo /usr/share/zfs/zloop.sh -t 600 -I 6 -l -m 1 -M -c $CORE_DIR -f $WORK_DIR -- -T 120 -P 60
+        # This workflow comes from the PR merge ref, but zloop.sh from the
+        # PR head. Only pass -k to a zloop.sh that knows it.
+        kill_opt=()
+        if grep -Eq 'getopts "[^"]*k:' /usr/share/zfs/zloop.sh; then
+          kill_opt=(-k 1800)
+        fi
+        sudo /usr/share/zfs/zloop.sh -t 600 -I 6 "${kill_opt[@]}" -l -m 1 -M -c $CORE_DIR -f $WORK_DIR -- -T 120 -P 60
     - name: Prepare artifacts
       if: failure() && steps.reuse.outputs.url == ''
       run: |

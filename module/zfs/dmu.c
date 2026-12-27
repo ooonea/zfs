@@ -562,7 +562,7 @@ dmu_buf_hold_array_by_dnode(dnode_t *dn, uint64_t offset, uint64_t length,
 		 * state will not yet be CACHED.
 		 */
 		if (read) {
-			if (i == nblks - 1 && blkid + i < dn->dn_maxblkid &&
+			if (i == nblks - 1 && blkid + i < dnode_maxblkid(dn) &&
 			    offset + length < db->db.db_offset +
 			    db->db.db_size) {
 				if (offset <= db->db.db_offset)
@@ -815,7 +815,7 @@ dmu_prefetch_by_dnode_impl(dnode_t *dn, int64_t level, uint64_t offset,
 		/*
 		 * Limit prefetch to present blocks.
 		 */
-		uint64_t size = (dn->dn_maxblkid + 1) << dn->dn_datablkshift;
+		uint64_t size = (dnode_maxblkid(dn) + 1) << dn->dn_datablkshift;
 		if (offset >= size) {
 			rw_exit(&dn->dn_struct_rwlock);
 			return;
@@ -1201,7 +1201,7 @@ dmu_free_long_range_impl(objset_t *os, dnode_t *dn, uint64_t offset,
 	if (dn == NULL)
 		return (SET_ERROR(EINVAL));
 
-	object_size = (dn->dn_maxblkid + 1) * dn->dn_datablksz;
+	object_size = (dnode_maxblkid(dn) + 1) * dn->dn_datablksz;
 	if (offset >= object_size)
 		return (0);
 
@@ -1309,10 +1309,11 @@ dmu_free_long_range(objset_t *os, uint64_t object,
 	 * It is important to zero out the maxblkid when freeing the entire
 	 * file, so that (a) subsequent calls to dmu_free_long_range_impl()
 	 * will take the fast path, and (b) dnode_reallocate() can verify
-	 * that the entire file has been freed.
+	 * that the entire file has been freed.  This is the only open context
+	 * decrease of dn_maxblkid; callers serialize it against writes.
 	 */
 	if (err == 0 && offset == 0 && length == DMU_OBJECT_END)
-		dn->dn_maxblkid = 0;
+		atomic_store_64(&dn->dn_maxblkid, 0);
 
 	dnode_rele(dn, FTAG);
 	return (err);
@@ -1369,8 +1370,13 @@ dmu_read_impl(dnode_t *dn, uint64_t offset, uint64_t size,
 	 * Deal with odd block sizes, where there can't be data past the first
 	 * block. If we ever do the tail block optimization, we will need to
 	 * handle that here as well.
+	 *
+	 * Only odd (non power-of-2) block sizes are guaranteed to be a single
+	 * block.  A power-of-2 object may have a block past dn_maxblkid that
+	 * is already dirty, since dbuf_dirty() raises dn_maxblkid only after
+	 * publishing the dirty record; let the normal path find it.
 	 */
-	if (dn->dn_maxblkid == 0) {
+	if (dnode_maxblkid(dn) == 0 && dn->dn_datablkshift == 0) {
 		uint64_t newsz = offset > dn->dn_datablksz ? 0 :
 		    MIN(size, dn->dn_datablksz - offset);
 		memset((char *)buf + newsz, 0, size - newsz);
@@ -1881,7 +1887,7 @@ dmu_object_cached_size(objset_t *os, uint64_t object,
 	 * contained in each such L1 block.
 	 */
 	uint_t nbps = bp_span_in_blocks(dn->dn_indblkshift, 1);
-	uint64_t l1blks = 1 + (dn->dn_maxblkid / nbps);
+	uint64_t l1blks = 1 + (dnode_maxblkid(dn) / nbps);
 
 	rw_enter(&dn->dn_struct_rwlock, RW_READER);
 	for (uint64_t blk = 0; blk < l1blks; blk++) {
@@ -2349,21 +2355,6 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	dr_next = list_next(&db->db_dirty_records, dr);
 	ASSERT(dr_next == NULL || dr_next->dr_txg < txg);
 
-	if (db->db_blkptr != NULL) {
-		/*
-		 * We need to fill in zgd_bp with the current blkptr so that
-		 * the nopwrite code can check if we're writing the same
-		 * data that's already on disk.  We can only nopwrite if we
-		 * are sure that after making the copy, db_blkptr will not
-		 * change until our i/o completes.  We ensure this by
-		 * holding the db_mtx, and only allowing nopwrite if the
-		 * block is not already dirty (see below).  This is verified
-		 * by dmu_sync_done(), which VERIFYs that the db_blkptr has
-		 * not changed.
-		 */
-		*zgd->zgd_bp = *db->db_blkptr;
-	}
-
 	/*
 	 * Assume the on-disk data is X, the current syncing data (in
 	 * txg - 1) is Y, and the current in-memory data is Z (currently
@@ -2385,6 +2376,13 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 	 * (dnode_block_freed()).  This behavior is verified by
 	 * zio_done(), which VERIFYs that the override BP is identical
 	 * to the on-disk BP.
+	 *
+	 * Check this before copying the BP.  The sync of a free zeroes
+	 * the BP before it removes the range from dn_free_ranges under
+	 * dn_mtx, without holding db_mtx, so a copy made before the
+	 * zeroing and a check made after the removal would nopwrite
+	 * against the freed block.  If dnode_block_freed() finds no
+	 * free, any free has already zeroed the BP.
 	 */
 	if (dr_next != NULL) {
 		zp.zp_nopwrite = B_FALSE;
@@ -2393,6 +2391,21 @@ dmu_sync(zio_t *pio, uint64_t txg, dmu_sync_cb_t *done, zgd_t *zgd)
 		if (dnode_block_freed(DB_DNODE(db), db->db_blkid))
 			zp.zp_nopwrite = B_FALSE;
 		DB_DNODE_EXIT(db);
+	}
+
+	if (db->db_blkptr != NULL) {
+		/*
+		 * We need to fill in zgd_bp with the current blkptr so that
+		 * the nopwrite code can check if we're writing the same
+		 * data that's already on disk.  We can only nopwrite if we
+		 * are sure that after making the copy, db_blkptr will not
+		 * change until our i/o completes.  We ensure this by
+		 * holding the db_mtx, and only allowing nopwrite if the
+		 * block is not already dirty (see above).  This is verified
+		 * by dmu_sync_done(), which VERIFYs that the db_blkptr has
+		 * not changed.
+		 */
+		*zgd->zgd_bp = *db->db_blkptr;
 	}
 
 	ASSERT(dr->dr_txg == txg);
@@ -2778,7 +2791,7 @@ dmu_offset_next_impl(objset_t *os, uint64_t object, boolean_t hole,
     uint64_t *off, boolean_t wait)
 {
 	dnode_t *dn;
-	uint64_t txg, maxtxg = 0;
+	uint64_t txg = 0, maxtxg = 0;
 	int err;
 
 restart:
@@ -3076,7 +3089,7 @@ __dmu_object_info_from_dnode(dnode_t *dn, dmu_object_info_t *doi)
 	doi->doi_compress = dn->dn_compress;
 	doi->doi_nblkptr = dn->dn_nblkptr;
 	doi->doi_physical_blocks_512 = (DN_USED_BYTES(dnp) + 256) >> 9;
-	doi->doi_max_offset = (dn->dn_maxblkid + 1) * dn->dn_datablksz;
+	doi->doi_max_offset = (dnode_maxblkid(dn) + 1) * dn->dn_datablksz;
 	doi->doi_fill_count = 0;
 	for (int i = 0; i < dnp->dn_nblkptr; i++)
 		doi->doi_fill_count += BP_GET_FILL(&dnp->dn_blkptr[i]);

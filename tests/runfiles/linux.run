@@ -24,12 +24,17 @@ tags = ['functional']
 
 [tests/functional/acl/posix:Linux]
 tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos',
-    'posix_004_pos', 'posix_005_pos']
+    'posix_004_pos', 'posix_005_pos', 'posix_006_pos',
+    'posix_007_pos', 'posix_008_pos', 'posix_009_pos', 'posix_010_pos']
 tags = ['functional', 'acl', 'posix']
 
 [tests/functional/acl/posix-sa:Linux]
 tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos', 'posix_004_pos']
 tags = ['functional', 'acl', 'posix-sa']
+
+[tests/functional/anyraid:Linux]
+tests = ['anyraid_create_child_fails']
+tags = ['functional', 'anyraid']
 
 [tests/functional/block_cloning:Linux]
 tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
@@ -48,7 +53,7 @@ tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
     'block_cloning_fideduperange_subblock',
     'block_cloning_fideduperange_tail',
     'block_cloning_disabled_fideduperange',
-    'block_cloning_sparse_past_eof']
+    'block_cloning_sparse_past_eof', 'block_cloning_clone_trunc_write']
 tags = ['functional', 'block_cloning']
 
 [tests/functional/chattr:Linux]
@@ -58,6 +63,10 @@ tags = ['functional', 'chattr']
 [tests/functional/cli_root/zfs:Linux]
 tests = ['zfs_003_neg']
 tags = ['functional', 'cli_root', 'zfs']
+
+[tests/functional/cli_root/zfs_load-key:Linux]
+tests = ['zfs_load-key_initramfs']
+tags = ['functional', 'cli_root', 'zfs_load-key']
 
 [tests/functional/cli_root/zfs_mount:Linux]
 tests = ['zfs_mount_006_pos', 'zfs_mount_008_pos', 'zfs_mount_013_pos',
@@ -100,6 +109,10 @@ tests = ['zpool_import_aux_paths', 'zpool_import_hostid_changed',
     'zpool_import_hostid_changed_cachefile_unclean_export']
 tags = ['functional', 'cli_root', 'zpool_import']
 
+[tests/functional/cli_root/zpool_initialize:Linux]
+tests = ['zpool_initialize_4kn']
+tags = ['functional', 'cli_root', 'zpool_initialize']
+
 [tests/functional/cli_root/zpool_reopen:Linux]
 tests = ['zpool_reopen_001_pos', 'zpool_reopen_002_pos',
     'zpool_reopen_003_pos', 'zpool_reopen_004_pos', 'zpool_reopen_005_pos',
@@ -133,7 +146,8 @@ tests = ['events_001_pos', 'events_002_pos', 'zed_rc_filter', 'zed_fd_spill',
     'zed_cksum_reported', 'zed_cksum_config', 'zed_io_config',
     'zed_slow_io', 'zed_slow_io_many_vdevs', 'zed_diagnose_multiple',
     'zed_synchronous_zedlet', 'slow_vdev_sit_out', 'slow_vdev_sit_out_neg',
-    'slow_vdev_degraded_sit_out', 'vdev_add_event']
+    'slow_vdev_degraded_sit_out', 'vdev_add_event', 'zed_reaper_stop',
+    'zed_zedlet_reap', 'zed_late_pool']
 tags = ['functional', 'events']
 
 [tests/functional/failmode:Linux]
@@ -154,11 +168,12 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
     'decompress_fault', 'fault_limits', 'scrub_after_resilver',
     'suspend_on_probe_errors', 'suspend_resume_single', 'suspend_draid_fgroups',
     'suspend_txg_sync_idle', 'suspend_zil_keep_first',
+    'write_reexecute_no_errlog',
     'zpool_status_-s']
 tags = ['functional', 'fault']
 
 [tests/functional/features/large_dnode:Linux]
-tests = ['large_dnode_002_pos', 'large_dnode_006_pos', 'large_dnode_008_pos']
+tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/getfsuuid:Linux]
@@ -190,7 +205,9 @@ tests = ['luks_sanity']
 tags = ['functional', 'luks']
 
 [tests/functional/mmap:Linux]
-tests = ['mmap_libaio_001_pos', 'mmap_sync_001_pos']
+tests = ['mmap_fadvise_readahead_subpage', 'mmap_fadvise_readahead_writer',
+    'mmap_fadvise_readahead_zero_partial', 'mmap_libaio_001_pos',
+    'mmap_sync_001_pos', 'mmap_sync_error', 'mmap_sync_truncate']
 tags = ['functional', 'mmap']
 
 [tests/functional/mmp:Linux]
@@ -220,7 +237,7 @@ tags = ['functional', 'procfs']
 [tests/functional/projectquota:Linux]
 tests = ['defaultprojectquota_001_pos', 'defaultprojectquota_005_pos',
     'projectid_001_pos', 'projectid_002_pos', 'projectid_003_pos',
-    'projectid_004_pos',
+    'projectid_004_pos', 'projectid_005_pos',
     'projectquota_001_pos', 'projectquota_003_pos', 'projectquota_006_pos',
     'projectspace_001_pos', 'projectspace_002_pos', 'projectspace_003_pos',
     'projectspace_004_pos', 'projectspace_005_pos', 'projecttree_001_pos']
@@ -244,6 +261,10 @@ pre =
 post =
 tests = ['simd_supported']
 tags = ['functional', 'simd']
+
+[tests/functional/slog:Linux]
+tests = ['slog_replay_fs_posixacl', 'slog_replay_fs_posixacl_order']
+tags = ['functional', 'slog']
 
 [tests/functional/snapdir:Linux]
 tests = ['snapdir_admin_create_destroy', 'snapdir_admin_rename_destroy',
@@ -279,7 +300,7 @@ tags = ['functional', 'user_namespace']
 
 [tests/functional/userquota:Linux]
 tests = ['groupspace_001_pos', 'groupspace_002_pos', 'groupspace_003_pos',
-    'groupspace_004_pos','userquota_013_pos', 'userspace_003_pos']
+    'groupspace_004_pos', 'userquota_013_pos', 'userspace_003_pos']
 tags = ['functional', 'userquota']
 
 [tests/functional/zvol/zvol_misc:Linux]
@@ -291,3 +312,9 @@ tags = ['functional', 'zvol', 'zvol_misc']
 tests = ['idmap_mount_001', 'idmap_mount_002', 'idmap_mount_003',
     'idmap_mount_004', 'idmap_mount_005']
 tags = ['functional', 'idmap_mount']
+
+[tests/unit/libtest:Linux]
+tests = ['get_debug_device']
+pre =
+post =
+tags = ['unit', 'libtest']

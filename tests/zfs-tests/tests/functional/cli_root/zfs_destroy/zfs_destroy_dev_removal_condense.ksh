@@ -40,6 +40,8 @@ function cleanup
 	poolexists $TESTPOOL2 && zpool destroy $TESTPOOL2
 	# reset livelist max size
 	set_tunable64 LIVELIST_MAX_ENTRIES $ORIGINAL_MAX
+	set_tunable32 LIVELIST_CONDENSE_SYNC_PAUSE 0
+	set_tunable32 LIVELIST_CONDENSE_NEW_ALLOC 0
 	[[ -f $VIRTUAL_DISK1 ]] && log_must rm $VIRTUAL_DISK1
 	[[ -f $VIRTUAL_DISK2 ]] && log_must rm $VIRTUAL_DISK2
 }
@@ -90,10 +92,10 @@ set_tunable32 LIVELIST_CONDENSE_SYNC_PAUSE 0
 # sync_pool waits for: sync until it has run.
 for i in {1..10}; do
 	sync_pool $TESTPOOL2
-	[[ "0" < "$(get_tunable LIVELIST_CONDENSE_NEW_ALLOC)" ]] && break
+	(( $(get_tunable LIVELIST_CONDENSE_NEW_ALLOC) > 0 )) && break
 done
 # Check that we've added new ALLOC blkptrs during the condense
-[[ "0" < "$(get_tunable LIVELIST_CONDENSE_NEW_ALLOC)" ]] || \
+(( $(get_tunable LIVELIST_CONDENSE_NEW_ALLOC) > 0 )) || \
     log_fail "removal/condense test failed"
 
 log_must zfs destroy $TESTPOOL2/$TESTCLONE

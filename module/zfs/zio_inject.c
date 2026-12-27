@@ -35,6 +35,7 @@
 
 #include <sys/arc.h>
 #include <sys/zio.h>
+#include <sys/zinject.h>
 #include <sys/zfs_ioctl.h>
 #include <sys/vdev_impl.h>
 #include <sys/dmu_objset.h>
@@ -56,11 +57,17 @@ uint32_t zio_injection_enabled = 0;
  * Data describing each zinject handler registered on the system, and
  * contains the list node linking the handler in the global zinject
  * handler list.
+ *
+ * The hooks below count matches and injections in zi_record holding
+ * inject_lock only as RW_READER, so the counts are updated atomically,
+ * except by the delay hook, which inject_delay_mtx already serializes.
+ *
+ * zi_spa_name is used in ZINJECT_DELAY_IMPORT/EXPORT, and FUNC_FAULT only
  */
 typedef struct inject_handler {
 	int			zi_id;
 	spa_t			*zi_spa;
-	char			*zi_spa_name; /* ZINJECT_DELAY_IMPORT only */
+	char			*zi_spa_name;
 	zinject_record_t	zi_record;
 	uint64_t		*zi_lanes;
 	int			zi_next_lane;
@@ -99,6 +106,23 @@ static kmutex_t inject_delay_mtx;
  * Used to assign unique identifying numbers to each new zinject handler.
  */
 static int inject_next_id = 1;
+
+/*
+ * Lock for inject_event_cv and inject_event_count.
+ */
+static kmutex_t inject_event_mtx;
+
+/*
+ * Number of injection events so far.
+ */
+static uint64_t inject_event_count;
+
+/*
+ * Broadcasts injection events to waiters.
+ */
+static kcondvar_t inject_event_cv;
+
+static void zio_inject_notify(void);
 
 /*
  * Test if the requested frequency was triggered
@@ -159,15 +183,336 @@ zio_match_handler(const zbookmark_phys_t *zb, uint64_t type, int dva,
 
 done:
 	if (matched) {
-		record->zi_match_count++;
+		atomic_inc_64(&record->zi_match_count);
 		injected = freq_triggered(record->zi_freq);
 	}
 
-	if (injected)
-		record->zi_inject_count++;
+	if (injected) {
+		atomic_inc_64(&record->zi_inject_count);
+		zio_inject_notify();
+	}
 
 	return (injected);
 }
+
+#ifdef ZFS_INJECT_POINTS
+static boolean_t
+zio_inject_handler_exists(int id)
+{
+	inject_handler_t *handler;
+
+	rw_enter(&inject_lock, RW_READER);
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_id == id)
+			break;
+	}
+	rw_exit(&inject_lock);
+
+	return (handler != NULL);
+}
+
+/*
+ * How a pause at an injection point ended.
+ */
+typedef enum zio_inject_pause_end {
+	ZIO_INJECT_PAUSE_CLEARED,	/* the handler was removed */
+	ZIO_INJECT_PAUSE_STOPPED,	/* zp_stop() returned B_TRUE */
+	ZIO_INJECT_PAUSE_EXPIRED,	/* the handler's bound passed */
+} zio_inject_pause_end_t;
+
+/*
+ * Block the calling thread until handler id is removed ("zinject -c"),
+ * until the point's zp_stop() returns B_TRUE, or, if bound is not zero,
+ * until bound nanoseconds have passed, and return which of these ended
+ * it.  Removing a handler is an injection event, so wait on the event cv
+ * and check again after each event.  zp_stop() is checked at least once
+ * a second.
+ */
+static zio_inject_pause_end_t
+zio_inject_pause(int id, const zio_inject_point_t *zp, hrtime_t bound)
+{
+	hrtime_t deadline = bound == 0 ? 0 : gethrtime() + bound;
+
+	for (;;) {
+		mutex_enter(&inject_event_mtx);
+		uint64_t seen = inject_event_count;
+		mutex_exit(&inject_event_mtx);
+
+		if (!zio_inject_handler_exists(id))
+			return (ZIO_INJECT_PAUSE_CLEARED);
+		if (zp->zp_stop != NULL && zp->zp_stop(zp->zp_stop_arg))
+			return (ZIO_INJECT_PAUSE_STOPPED);
+
+		hrtime_t wakeup = gethrtime() + SEC2NSEC(1);
+		if (deadline != 0) {
+			if (gethrtime() >= deadline)
+				return (ZIO_INJECT_PAUSE_EXPIRED);
+			wakeup = MIN(wakeup, deadline);
+		}
+
+		mutex_enter(&inject_event_mtx);
+		while (inject_event_count == seen) {
+			if (cv_timedwait_hires(&inject_event_cv,
+			    &inject_event_mtx, wakeup, MSEC2NSEC(1),
+			    CALLOUT_FLAG_ABSOLUTE) < 0)
+				break;
+		}
+		mutex_exit(&inject_event_mtx);
+	}
+}
+
+/*
+ * A bounded pause of handler id ended by its bound.  Count that as a
+ * further injection, if the handler is still there, so that a test can
+ * tell from the handler's INJECT count how its pauses ended.
+ */
+static void
+zio_inject_pause_expired(int id)
+{
+	inject_handler_t *handler;
+
+	rw_enter(&inject_lock, RW_WRITER);
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_id == id) {
+			handler->zi_record.zi_inject_count++;
+			break;
+		}
+	}
+	rw_exit(&inject_lock);
+
+	if (handler != NULL)
+		zio_inject_notify();
+}
+
+/*
+ * Return B_TRUE if name is pool, or the name of a dataset in pool.
+ */
+static boolean_t
+zinject_pool_match(const char *name, const char *pool)
+{
+	size_t len = strcspn(name, "/@#");
+
+	return (strncmp(name, pool, len) == 0 && pool[len] == '\0');
+}
+
+/*
+ * The injection point zp has been reached in pool spa.  If a
+ * ZINJECT_FUNC_FAULT ("zinject -n") handler for the point matches, perform
+ * its action:
+ *
+ * ZINJECT_POINT_ERROR	set *error to the handler's error and return 1.
+ *			The handler is then removed, so the next hit
+ *			succeeds and a test sees a failure followed by a
+ *			success.
+ * ZINJECT_POINT_DELAY	sleep for the handler's delay, then return 0.
+ * ZINJECT_POINT_PAUSE	block until the handler is removed, until
+ *			zp->zp_stop() returns B_TRUE (then set
+ *			zp->zp_stopped), or until the handler's bound
+ *			(zi_timer, if not zero) has passed, and return 0.
+ *			A pause that ends by its bound is counted as a
+ *			further injection, and the handler stays.
+ *
+ * Otherwise return 0.  Callers test zio_injection_enabled first; most
+ * points do so through ZINJECT_POINT() and its variants (sys/zinject.h).
+ *
+ * Each action taken is an injection event, so "zinject -w" returns once a
+ * thread has reached the point; for a pause, the thread is then blocked.
+ */
+int
+zio_handle_point_injection(spa_t *spa, zio_inject_point_t *zp, int *error)
+{
+	return (zio_handle_point_injection_name(spa_name(spa), zp, error));
+}
+
+/*
+ * As zio_handle_point_injection(), for a point reached without a pool
+ * held, where there may be no spa_t: name is the name of the pool, or of
+ * a dataset in it.  Handlers are matched by pool name and hold no
+ * reference on the pool, so the name is all this needs.
+ */
+int
+zio_handle_point_injection_name(const char *name, zio_inject_point_t *zp,
+    int *error)
+{
+	const char *tag = zp->zp_name;
+	inject_handler_t *handler;
+	uint64_t action = ZINJECT_POINT_ERROR;
+	hrtime_t delay = 0;
+	int id = 0;
+	int ret = 0;
+
+	rw_enter(&inject_lock, RW_WRITER);
+
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_record.zi_cmd != ZINJECT_FUNC_FAULT ||
+		    handler->zi_spa_name == NULL ||
+		    !zinject_pool_match(name, handler->zi_spa_name) ||
+		    strcmp(tag, handler->zi_record.zi_func) != 0)
+			continue;
+
+		handler->zi_record.zi_match_count++;
+		if (!freq_triggered(handler->zi_record.zi_freq))
+			continue;
+
+		handler->zi_record.zi_inject_count++;
+		action = handler->zi_record.zi_type;
+		delay = handler->zi_record.zi_timer;
+		id = handler->zi_id;
+		break;
+	}
+	if (handler != NULL && action == ZINJECT_POINT_ERROR) {
+		*error = handler->zi_record.zi_error;
+		ret = 1;
+		list_remove(&inject_handlers, handler);
+	}
+	rw_exit(&inject_lock);
+
+	if (handler == NULL)
+		return (0);
+
+	zio_inject_notify();
+
+	switch (action) {
+	case ZINJECT_POINT_ERROR:
+		ASSERT3U(zio_injection_enabled, >, 0);
+		atomic_dec_32(&zio_injection_enabled);
+
+		ASSERT0P(handler->zi_spa);
+		if (handler->zi_spa_name != NULL)
+			spa_strfree(handler->zi_spa_name);
+
+		kmem_free(handler, sizeof (inject_handler_t));
+		break;
+	case ZINJECT_POINT_DELAY:
+		zfs_sleep_until(gethrtime() + delay);
+		break;
+	case ZINJECT_POINT_PAUSE: {
+		zio_inject_pause_end_t end;
+
+		zfs_dbgmsg("zinject: handler %d paused at %s", id, tag);
+		end = zio_inject_pause(id, zp, delay);
+		zp->zp_stopped = (end == ZIO_INJECT_PAUSE_STOPPED);
+		if (end == ZIO_INJECT_PAUSE_EXPIRED)
+			zio_inject_pause_expired(id);
+		zfs_dbgmsg("zinject: handler %d %s at %s", id,
+		    end == ZIO_INJECT_PAUSE_STOPPED ? "stopped" :
+		    end == ZIO_INJECT_PAUSE_EXPIRED ? "expired" : "resumed",
+		    tag);
+		break;
+	}
+	}
+
+	return (ret);
+}
+
+/*
+ * Whether a handler exists for the injection point point in the pool that
+ * name (a pool or dataset name) is in.  This takes inject_lock as reader
+ * only, so that a point nobody armed costs neither the writer lock nor
+ * formatting its message.
+ */
+static boolean_t
+zinject_point_armed(const char *name, const char *point)
+{
+	inject_handler_t *handler;
+
+	rw_enter(&inject_lock, RW_READER);
+	for (handler = list_head(&inject_handlers); handler != NULL;
+	    handler = list_next(&inject_handlers, handler)) {
+		if (handler->zi_record.zi_cmd == ZINJECT_FUNC_FAULT &&
+		    handler->zi_spa_name != NULL &&
+		    zinject_pool_match(name, handler->zi_spa_name) &&
+		    strcmp(point, handler->zi_record.zi_func) == 0)
+			break;
+	}
+	rw_exit(&inject_lock);
+
+	return (handler != NULL);
+}
+
+/*
+ * If a handler for the point zp exists in the pool that name is in, log
+ * that the point was reached ("zinject: POINT in NAME", followed by ": "
+ * and fmt formatted, if fmt isn't NULL), then handle it as
+ * zio_handle_point_injection_name() does.  Returns the injected error, or
+ * 0.
+ */
+static int
+zinject_point_va(const char *name, zio_inject_point_t *zp, const char *fmt,
+    va_list adx)
+{
+	int error = 0;
+
+	if (name == NULL || zp->zp_name == NULL ||
+	    !zinject_point_armed(name, zp->zp_name))
+		return (0);
+
+	if (fmt != NULL) {
+		char buf[256];
+
+		(void) vsnprintf(buf, sizeof (buf), fmt, adx);
+		zfs_dbgmsg("zinject: %s in %s: %s", zp->zp_name, name, buf);
+	} else {
+		zfs_dbgmsg("zinject: %s in %s", zp->zp_name, name);
+	}
+	(void) zio_handle_point_injection_name(name, zp, &error);
+
+	return (error);
+}
+
+/* See ZINJECT_POINT(). */
+int
+zinject_point(spa_t *spa, const char *name, const char *fmt, ...)
+{
+	zio_inject_point_t zp = { .zp_name = name };
+	va_list adx;
+	int error;
+
+	va_start(adx, fmt);
+	error = zinject_point_va(spa_name(spa), &zp, fmt, adx);
+	va_end(adx);
+
+	return (error);
+}
+
+/* See ZINJECT_POINT_NAME(). */
+int
+zinject_point_name(const char *name, const char *point, const char *fmt,
+    ...)
+{
+	zio_inject_point_t zp = { .zp_name = point };
+	va_list adx;
+	int error;
+
+	va_start(adx, fmt);
+	error = zinject_point_va(name, &zp, fmt, adx);
+	va_end(adx);
+
+	return (error);
+}
+
+/* See ZINJECT_POINT_STOP(). */
+boolean_t
+zinject_point_stop(spa_t *spa, const char *name,
+    boolean_t (*stop)(void *), void *arg, const char *fmt, ...)
+{
+	zio_inject_point_t zp = {
+		.zp_name = name,
+		.zp_stop = stop,
+		.zp_stop_arg = arg,
+	};
+	va_list adx;
+
+	va_start(adx, fmt);
+	(void) zinject_point_va(spa_name(spa), &zp, fmt, adx);
+	va_end(adx);
+
+	return (zp.zp_stopped);
+}
+#endif	/* ZFS_INJECT_POINTS */
 
 /*
  * Panic the system when a config change happens in the function
@@ -191,8 +536,9 @@ zio_handle_panic_injection(spa_t *spa, const char *tag, uint64_t type)
 
 		if (handler->zi_record.zi_type == type &&
 		    strcmp(tag, handler->zi_record.zi_func) == 0) {
-			handler->zi_record.zi_match_count++;
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
+			zio_inject_notify();
 			panic("Panic requested in function %s\n", tag);
 		}
 	}
@@ -361,8 +707,9 @@ zio_handle_label_injection(zio_t *zio, int error)
 
 		if (zio->io_vd->vdev_guid == handler->zi_record.zi_guid &&
 		    (offset >= start && offset <= end)) {
-			handler->zi_record.zi_match_count++;
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
+			zio_inject_notify();
 			ret = error;
 			break;
 		}
@@ -456,7 +803,8 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 
 			if (handler->zi_record.zi_error == err1 ||
 			    handler->zi_record.zi_error == err2) {
-				handler->zi_record.zi_match_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_match_count);
 
 				/*
 				 * limit error injection if requested
@@ -464,7 +812,9 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 				if (!freq_triggered(handler->zi_record.zi_freq))
 					continue;
 
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
+				zio_inject_notify();
 
 				/*
 				 * For a failed open, pretend like the device
@@ -502,8 +852,11 @@ zio_handle_device_injection_impl(vdev_t *vd, zio_t *zio, int err1, int err2)
 				break;
 			}
 			if (handler->zi_record.zi_error == ENXIO) {
-				handler->zi_record.zi_match_count++;
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_match_count);
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
+				zio_inject_notify();
 				ret = SET_ERROR(EIO);
 				break;
 			}
@@ -549,7 +902,7 @@ zio_handle_ignored_writes(zio_t *zio)
 		    handler->zi_record.zi_cmd != ZINJECT_IGNORED_WRITES)
 			continue;
 
-		handler->zi_record.zi_match_count++;
+		atomic_inc_64(&handler->zi_record.zi_match_count);
 
 		/*
 		 * Positive duration implies # of seconds, negative
@@ -564,7 +917,8 @@ zio_handle_ignored_writes(zio_t *zio)
 
 		/* Have a "problem" writing 60% of the time */
 		if (random_in_range(100) < 60) {
-			handler->zi_record.zi_inject_count++;
+			atomic_inc_64(&handler->zi_record.zi_inject_count);
+			zio_inject_notify();
 			zio->io_pipeline &= ~ZIO_VDEV_IO_STAGES;
 		}
 		break;
@@ -590,8 +944,9 @@ spa_handle_ignored_writes(spa_t *spa)
 		    handler->zi_record.zi_cmd != ZINJECT_IGNORED_WRITES)
 			continue;
 
-		handler->zi_record.zi_match_count++;
-		handler->zi_record.zi_inject_count++;
+		atomic_inc_64(&handler->zi_record.zi_match_count);
+		atomic_inc_64(&handler->zi_record.zi_inject_count);
+		zio_inject_notify();
 
 		if (handler->zi_record.zi_duration > 0) {
 			VERIFY(handler->zi_record.zi_timer == 0 ||
@@ -767,7 +1122,7 @@ zio_handle_io_delay(zio_t *zio)
 		    min_handler->zi_record.zi_nlanes;
 
 		min_handler->zi_record.zi_inject_count++;
-
+		zio_inject_notify();
 	}
 
 	mutex_exit(&inject_delay_mtx);
@@ -793,11 +1148,13 @@ zio_handle_pool_delay(spa_t *spa, hrtime_t elapsed, zinject_type_t command)
 	    handler = list_next(&inject_handlers, handler)) {
 		ASSERT3P(handler->zi_spa_name, !=, NULL);
 		if (strcmp(spa_name(spa), handler->zi_spa_name) == 0) {
-			handler->zi_record.zi_match_count++;
+			atomic_inc_64(&handler->zi_record.zi_match_count);
 			uint64_t pause =
 			    SEC2NSEC(handler->zi_record.zi_duration);
 			if (pause > elapsed) {
-				handler->zi_record.zi_inject_count++;
+				atomic_inc_64(
+				    &handler->zi_record.zi_inject_count);
+				zio_inject_notify();
 				delay = pause - elapsed;
 			}
 			id = handler->zi_id;
@@ -1031,6 +1388,19 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 			if (record->zi_cmd == ZINJECT_DELAY_EXPORT && !has_spa)
 				return (SET_ERROR(ENOENT));
 			spa = NULL;
+		} else if (record->zi_cmd == ZINJECT_FUNC_FAULT) {
+#ifndef ZFS_INJECT_POINTS
+			/* Injection points are not built into this module. */
+			return (SET_ERROR(ENOTSUP));
+#else
+			if (record->zi_func[0] == '\0' ||
+			    record->zi_type > ZINJECT_POINT_PAUSE)
+				return (SET_ERROR(EINVAL));
+			if (record->zi_type == ZINJECT_POINT_DELAY &&
+			    record->zi_timer == 0)
+				return (SET_ERROR(EINVAL));
+			spa = NULL;
+#endif
 		} else {
 			/*
 			 * spa_inject_ref() will add an injection reference,
@@ -1076,6 +1446,8 @@ zio_inject_fault(char *name, int flags, int *id, zinject_record_t *record)
 		list_insert_tail(&inject_handlers, handler);
 		atomic_inc_32(&zio_injection_enabled);
 
+		zio_inject_notify();
+
 		rw_exit(&inject_lock);
 	}
 
@@ -1106,8 +1478,21 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 	inject_handler_t *handler;
 	int ret;
 
-	spa_namespace_enter(FTAG);
-	rw_enter(&inject_lock, RW_READER);
+	/*
+	 * No spa_namespace_lock, so that the handlers can be listed while
+	 * an import is paused at a point that it reaches holding that lock
+	 * (spa_load:trusted-config, spa_load:checkpoint, spa_load:uberblock).
+	 * It isn't needed for spa_name(): the handler can't be removed while
+	 * inject_lock is held, and its injection reference
+	 * (spa_inject_addref()) makes spa_export_common() refuse to export
+	 * or destroy its spa, except a pool left uninitialized (as by
+	 * "zinject -u"), which is exported before that check.  The lock
+	 * wouldn't cover that case either, as the handler keeps its pointer.
+	 *
+	 * As a writer, so that no hook is between counting a match and
+	 * counting its injection while the record is copied.
+	 */
+	rw_enter(&inject_lock, RW_WRITER);
 
 	for (handler = list_head(&inject_handlers); handler != NULL;
 	    handler = list_next(&inject_handlers, handler))
@@ -1128,9 +1513,74 @@ zio_inject_list_next(int *id, char *name, size_t buflen,
 	}
 
 	rw_exit(&inject_lock);
-	spa_namespace_exit(FTAG);
 
 	return (ret);
+}
+
+/*
+ * Waits on injection events (handler added, removed, or event injected).
+ * Callers set *state to 0 initially and should pass the updated value back to
+ * successive calls to ensure that no events are lost between wait calls.
+ * If no event occurred since *state was updated, waits for up to timeout
+ * nanoseconds.  A timeout of 0 (or less) doesn't wait, and a timeout too
+ * long to add to the current time (such as INT64_MAX) waits until an
+ * event occurs or a signal is caught.
+ * Returns 0 if an event occurred since *state was updated, EINTR if a signal is
+ * caught, or ETIMEDOUT if no event occurred within the timeout.
+ */
+int
+zio_inject_wait(uint64_t *state, hrtime_t timeout)
+{
+	hrtime_t now = gethrtime();
+	hrtime_t deadline = 0;
+	int error;
+	int rc = 1;
+
+	/*
+	 * The cv functions add a relative timeout to the current time, so
+	 * wait for an absolute deadline, and without one when that sum
+	 * would overflow.
+	 */
+	if (timeout > 0 && timeout < INT64_MAX - now)
+		deadline = now + timeout;
+
+	mutex_enter(&inject_event_mtx);
+	while (timeout > 0 && *state > inject_event_count) {
+		if (deadline == 0) {
+			rc = cv_wait_sig(&inject_event_cv, &inject_event_mtx);
+		} else {
+			rc = cv_timedwait_sig_hires(&inject_event_cv,
+			    &inject_event_mtx, deadline, USEC2NSEC(1),
+			    CALLOUT_FLAG_ABSOLUTE);
+		}
+		if (rc <= 0)
+			break;
+	}
+	if (*state <= inject_event_count)
+		rc = 1;
+	*state = inject_event_count + 1;
+	mutex_exit(&inject_event_mtx);
+
+	if (rc > 0)
+		error = 0;
+	else if (rc < 0)
+		error = ETIMEDOUT;
+	else
+		error = EINTR;
+
+	return (error);
+}
+
+/*
+ * Wakes up all calls to zio_inject_wait.
+ */
+static void
+zio_inject_notify(void)
+{
+	mutex_enter(&inject_event_mtx);
+	++inject_event_count;
+	cv_broadcast(&inject_event_cv);
+	mutex_exit(&inject_event_mtx);
 }
 
 /*
@@ -1162,6 +1612,8 @@ zio_clear_fault(int id)
 	list_remove(&inject_handlers, handler);
 	rw_exit(&inject_lock);
 
+	zio_inject_notify();
+
 	if (handler->zi_record.zi_cmd == ZINJECT_DELAY_IO) {
 		ASSERT3P(handler->zi_lanes, !=, NULL);
 		kmem_free(handler->zi_lanes, sizeof (*handler->zi_lanes) *
@@ -1186,6 +1638,8 @@ zio_inject_init(void)
 {
 	rw_init(&inject_lock, NULL, RW_DEFAULT, NULL);
 	mutex_init(&inject_delay_mtx, NULL, MUTEX_DEFAULT, NULL);
+	mutex_init(&inject_event_mtx, NULL, MUTEX_DEFAULT, NULL);
+	cv_init(&inject_event_cv, NULL, CV_DEFAULT, NULL);
 	list_create(&inject_handlers, sizeof (inject_handler_t),
 	    offsetof(inject_handler_t, zi_link));
 }
@@ -1196,6 +1650,8 @@ zio_inject_fini(void)
 	list_destroy(&inject_handlers);
 	mutex_destroy(&inject_delay_mtx);
 	rw_destroy(&inject_lock);
+	mutex_destroy(&inject_event_mtx);
+	cv_destroy(&inject_event_cv);
 }
 
 EXPORT_SYMBOL(zio_injection_enabled);

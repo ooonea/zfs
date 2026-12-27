@@ -1,3 +1,4 @@
+/append_only_ops
 /badsend
 /btree_test
 /chg_usr_exec
@@ -5,6 +6,7 @@
 /clone_after_trunc
 /clone_mmap_cached
 /clone_mmap_write
+/compat_ioctl
 /crypto_test
 /devname2devid
 /dio_append_fallocate
@@ -31,17 +33,24 @@
 /mktree
 /mmap_eof_extend
 /mmap_exec
+/mmap_fadvise_readahead_subpage
+/mmap_fadvise_readahead_writer
+/mmap_fadvise_readahead_zero_partial
 /mmap_ftruncate
 /mmap_libaio
 /mmap_read_truncate
 /mmap_stale_check
 /mmap_seek
 /mmap_sync
+/mmap_sync_errno
+/mmap_sync_truncate
 /mmapwrite
 /mmap_write_sync
 /mount_null_source
 /nvlist_to_lua
+/nvlist_unterminated
 /open_by_fid
+/quotactl_fd
 /randfree_file
 /randwritecomp
 /read_dos_attributes
@@ -55,6 +64,7 @@
 /stride_dd
 /threadsappend
 /user_ns_exec
+/vdev_set_props
 /write_dos_attributes
 /xattrtest
 /zed_fd_spill-zedlet
@@ -75,3 +85,4 @@
 /setlease
 /file_unlink_fh
 /zcp_support
+/xattrutil

@@ -33,6 +33,7 @@
 #include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/prefetch.h>
+#include <linux/rcupdate.h>
 
 /*
  * Linux 3.16 replaced smp_mb__{before,after}_{atomic,clear}_{dec,inc,bit}()
@@ -152,8 +153,10 @@ kv_alloc(spl_kmem_cache_t *skc, int size, int flags)
 	 * Slabs are only grown from spl_cache_grow_work(), which can sleep
 	 * and reclaim directly, so don't wake kswapd from here.  The order-0
 	 * allocations keep direct reclaim, so this cannot fail where it
-	 * would not have failed before.
+	 * would not have failed before.  Keep the order-0 wakeup at the low
+	 * watermark though.
 	 */
+	spl_wake_kswapd_if_needed();
 	ptr = spl_vmalloc(size, lflags & ~__GFP_KSWAPD_RECLAIM);
 
 	/* Resulting allocated memory will be page aligned */
@@ -832,9 +835,20 @@ spl_kmem_cache_destroy(spl_kmem_cache_t *skc)
 {
 	DECLARE_WAIT_QUEUE_HEAD(wq);
 	taskqid_t id;
+	boolean_t busy;
 
 	ASSERT(skc->skc_magic == SKC_MAGIC);
 	ASSERT(skc->skc_flags & (KMC_KVMEM | KMC_SLAB));
+
+	/*
+	 * Let pending RCU frees into this cache finish before it is
+	 * marked for destruction.
+	 */
+	spin_lock(&skc->skc_lock);
+	busy = (skc->skc_obj_alloc != 0 || skc->skc_obj_emergency != 0);
+	spin_unlock(&skc->skc_lock);
+	if (busy || percpu_counter_sum(&skc->skc_linux_alloc) != 0)
+		rcu_barrier();
 
 	down_write(&spl_kmem_cache_sem);
 	list_del_init(&skc->skc_list);

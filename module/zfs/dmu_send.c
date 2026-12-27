@@ -19,6 +19,7 @@
  * Copyright (c) 2016 Actifio, Inc. All rights reserved.
  * Copyright (c) 2019, 2024, Klara, Inc.
  * Copyright (c) 2019, Allan Jude
+ * Copyright (c) 2026, Hewlett Packard Enterprise Development LP.
  */
 
 #include <sys/dmu.h>
@@ -420,7 +421,10 @@ dump_redact(dmu_send_cookie_t *dscp, uint64_t object, uint64_t offset,
 		 */
 		if (drrr->drr_object == object && drrr->drr_offset +
 		    drrr->drr_length == offset) {
-			drrr->drr_length += length;
+			if (offset + length < offset || length == UINT64_MAX)
+				drrr->drr_length = UINT64_MAX;
+			else
+				drrr->drr_length += length;
 			return (0);
 		} else {
 			/* not a continuation.  Push out pending record */
@@ -2076,6 +2080,14 @@ setup_featureflags(struct dmu_send_params *dspp, objset_t *os,
 		*featureflags |= DMU_BACKUP_FEATURE_LARGE_MICROZAP;
 	}
 
+	/*
+	 * TinyZAP is tracked at pool level (not per dataset), so tag
+	 * all sends from a pool that has TinyZAP objects active.
+	 */
+	if (spa_feature_is_active(dp->dp_spa, SPA_FEATURE_TINYZAP)) {
+		*featureflags |= DMU_BACKUP_FEATURE_TINYZAP;
+	}
+
 	return (0);
 }
 
@@ -2484,19 +2496,9 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	 * it can't be modified.
 	 */
 	if (!dspp->rawok && os->os_encrypted &&
-	    arc_is_unauthenticated(os->os_phys_buf)) {
-		zbookmark_phys_t zb;
-
-		SET_BOOKMARK(&zb, to_ds->ds_object, ZB_ROOT_OBJECT,
-		    ZB_ROOT_LEVEL, ZB_ROOT_BLKID);
-		err = arc_untransform(os->os_phys_buf, os->os_spa,
-		    &zb, B_FALSE);
-		if (err != 0) {
-			dsl_pool_rele(dp, tag);
-			return (err);
-		}
-
-		ASSERT0(arc_is_unauthenticated(os->os_phys_buf));
+	    (err = dmu_objset_authenticate(os)) != 0) {
+		dsl_pool_rele(dp, tag);
+		return (err);
 	}
 
 	if ((err = setup_featureflags(dspp, os, &featureflags)) != 0) {
@@ -2613,8 +2615,10 @@ dmu_send_impl(struct dmu_send_params *dspp)
 	if (resuming || book_resuming) {
 		err = setup_resume_points(dspp, to_arg, from_arg,
 		    rlt_arg, smt_arg, resuming, os, redact_rl, nvl);
-		if (err != 0)
+		if (err != 0) {
+			fnvlist_free(nvl);
 			goto out;
+		}
 	}
 
 	if (featureflags & DMU_BACKUP_FEATURE_RAW) {

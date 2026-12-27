@@ -16,6 +16,7 @@ OSv=$OS
 FREEBSD_REL="https://download.freebsd.org/releases/CI-IMAGES"
 FREEBSD_SNAP="https://download.freebsd.org/snapshots/CI-IMAGES"
 URLxz=""
+ci_revision=""
 
 # Ubuntu mirrors
 UBMIRROR="https://cloud-images.ubuntu.com"
@@ -51,10 +52,10 @@ case "$OS" in
     URL="https://repo.almalinux.org/almalinux/10/cloud/x86_64_v2/images/AlmaLinux-10-GenericCloud-latest.x86_64_v2.qcow2"
     ;;
   alpine3-24*)
-    OSNAME="Alpine Linux 3.24.2"
+    OSNAME="Alpine Linux 3.24.4"
     # Alpine Linux v3.22 and v3.23 are unknown to osinfo as of 2025-12-26.
     OSv="alpinelinux3.21"
-    URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.2-x86_64-cloudinit-r2.qcow2"
+    URL="https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/cloud/alpine-3.24.4-x86_64-cloudinit-r0.qcow2"
     ;;
   archlinux)
     OSNAME="Archlinux"
@@ -96,11 +97,6 @@ case "$OS" in
     OPTS[0]="--boot"
     OPTS[1]="uefi=on"
     ;;
-  fedora43)
-    OSNAME="Fedora 43"
-    OSv="fedora-unknown"
-    URL="https://download.fedoraproject.org/pub/fedora/linux/releases/43/Cloud/x86_64/images/Fedora-Cloud-Base-Generic-43-1.6.x86_64.qcow2"
-    ;;
   fedora44)
     OSNAME="Fedora 44"
     OSv="fedora-unknown"
@@ -118,8 +114,8 @@ case "$OS" in
     URLxz="$FREEBSD_REL/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI.raw.xz"
     KSRC="$FREEBSD_REL/../amd64/$FreeBSD/src.txz"
     ;;
-  freebsd15-1r)
-    FreeBSD="15.1-RELEASE"
+  freebsd15-2r)
+    FreeBSD="15.2-RELEASE"
     OSNAME="FreeBSD $FreeBSD"
     OSv="freebsd14.0"
     URLxz="$FREEBSD_REL/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI-ufs.raw.xz"
@@ -133,7 +129,7 @@ case "$OS" in
     KSRC="$FREEBSD_SNAP/../amd64/$FreeBSD/src.txz"
     ;;
   freebsd15-2s)
-    FreeBSD="15.2-PRERELEASE"
+    FreeBSD="15.2-STABLE"
     OSNAME="FreeBSD $FreeBSD"
     OSv="freebsd14.0"
     URLxz="$FREEBSD_SNAP/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI-ufs.raw.xz"
@@ -208,20 +204,27 @@ while true; do test -b $DISK && break; sleep 1; done
 
 # We first try to download with 'axel', which is faster than curl, but fallback
 # to curl if that doesn't work.  It is hoped that the curl fallback will get
-# around the occasional "ERROR 502: Bad Gateway" errors.
+# around the occasional "ERROR 502: Bad Gateway" errors.  axel can stall
+# without exiting, so bound it with timeout, and let curl give up on a
+# stalled transfer.  Remove a partial file so it isn't taken as a download.
+# Keep the axel bound well inside the "Start build machine" step limit in
+# zfs-qemu.yml: FreeBSD fetches both the image and src.txz with it, and
+# curl must still have time to run after them.
+AXEL="timeout -k 1m 8m axel"
+CURL="curl --fail -LSs --speed-limit 10240 --speed-time 60"
 IMG="/mnt/tests/cloud-image"
-for cmd in 'axel -q -o' 'curl --fail -LSs -o' ; do
+for cmd in "$AXEL -q -o" "$CURL -o" ; do
   if [ ! -z "$URLxz" ]; then
     echo "Loading $URLxz with $cmd..."
-    time eval "$cmd $IMG $URLxz" || true
+    time eval "$cmd $IMG $URLxz" || rm -f $IMG
 
     if [ ! -s ~/src.txz ] ; then
       echo "Loading $KSRC with $cmd..."
-      time eval "$cmd ~/src.txz $KSRC" || true
+      time eval "$cmd ~/src.txz $KSRC" || rm -f ~/src.txz
     fi
   else
     echo "Loading $URL with $cmd..."
-    time eval "$cmd $IMG $URL" || true
+    time eval "$cmd $IMG $URL" || rm -f $IMG
   fi
 
   if [ -s "$IMG" ] ; then
@@ -257,12 +260,50 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
   URLxz=$(wget --accept "*.raw.xz" --spider -np --recursive  --no-verbose \
     $(dirname $(dirname $URLxz)) 2>&1  | awk '/200 OK/{print $(NF-2)}' | \
     sort -n | tail -n 1)
-  echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
-  curl --fail -LSs -o $IMG $URLxz
+  if [ -n "$URLxz" ]; then
+    echo "Couldn't download FreeBSD raw.xz.  Trying fallback snapshot $URLxz"
+    curl --fail -LSs -o "$IMG" "$URLxz"
+  elif [ "$OS" = freebsd16-0c ]; then
+    # FreeBSD CI publishes a test VM even when there are no release snapshots.
+    # Its server can take over an hour for the image, so zfs-qemu.yml
+    # restores the image freebsd-ci-image.yml last cached.  Try for a newer
+    # one, but if that fails, any cached image is better than none.
+    CI_IMAGE=.github/workflows/scripts/freebsd-ci-image.sh
+    dir=~/freebsd-ci-image
+    cached=$(cat $dir/revision.txt 2>/dev/null || true)
+    latest=$($CI_IMAGE revision || true)
+    echo "FreeBSD CI test image: latest ${latest:-unknown}, cached ${cached:-none}"
+    if [ -n "$latest" ] && [ "$latest" != "$cached" ]; then
+      # With a cached image, spend at most 20 minutes on a newer one.
+      # Without one, only the step timeout limits it ("timeout 0").
+      if timeout -k 1m "$([ -n "$cached" ] && echo 20m || echo 0)" \
+          $CI_IMAGE fetch "$latest" /mnt/tests/freebsd-ci; then
+        dir=/mnt/tests/freebsd-ci
+      elif [ -n "$cached" ]; then
+        echo "::warning::Could not download FreeBSD CI test image" \
+          "$latest, using cached image $cached"
+      fi
+    elif [ -z "$latest" ] && [ -n "$cached" ]; then
+      echo "::warning::Could not look up the latest FreeBSD CI test image," \
+        "using cached image $cached"
+    fi
+    if [ ! -s $dir/revision.txt ]; then
+      echo "No FreeBSD CI test image for $OS" >&2
+      exit 1
+    fi
+    ci_revision=$(cat $dir/revision.txt)
+    echo "Using FreeBSD CI test image at $ci_revision"
+    IMG=$dir/disk-test.img.zst
+  else
+    echo "No FreeBSD snapshot image found for $OS" >&2
+    exit 1
+  fi
 fi
 
 echo "Importing VM image to zvol..."
-if [ ! -z "$URLxz" ]; then
+if [ -n "$ci_revision" ]; then
+  (set -o pipefail; zstdcat "$IMG" | sudo dd of="$DISK" bs=4M)
+elif [ ! -z "$URLxz" ]; then
   xzcat -T0 $IMG | sudo dd of=$DISK bs=4M
 else
   sudo qemu-img dd -f qcow2 -O raw if=$IMG of=$DISK bs=4M
@@ -270,6 +311,25 @@ fi
 rm -f $IMG
 
 PUBKEY=$(cat ~/.ssh/id_ed25519.pub)
+if [ -n "$ci_revision" ]; then
+  # The FreeBSD CI guest runs run.sh from a tar archive on its second disk.
+  # Only the build VM needs it. Its clones boot with cloud-init below.
+  cat > /mnt/tests/run.sh <<'EOF'
+#!/bin/sh
+set -eu
+install -d -m 700 /root/.ssh
+install -m 600 /meta/id_ed25519.pub /root/.ssh/authorized_keys
+# Leave the base system's ZFS module unloaded on the build and test boots.
+sysrc kld_list="" ifconfig_vtnet0=SYNCDHCP sshd_enable=YES \
+    sshd_flags="-o PermitRootLogin=prohibit-password"
+service growfs onestart
+service netif restart vtnet0
+service sshd start
+EOF
+  tar --format=ustar -cf /mnt/tests/freebsd-ci.tar -C /mnt/tests run.sh \
+    -C "$HOME/.ssh" id_ed25519.pub
+  OPTS=(--disk path=/mnt/tests/freebsd-ci.tar,bus=virtio,format=raw)
+fi
 if [ ${OS:0:7} != "freebsd" ]; then
   cat <<EOF > /tmp/user-data
 #cloud-config
@@ -378,12 +438,15 @@ else
     ssh 2>/dev/null root@vm0 true && break
     sleep 1
   done
-  if [ -s ~/src.txz ]; then
+  if [ -z "$ci_revision" ] && [ -s ~/src.txz ]; then
     scp ~/src.txz "root@vm0:/tmp/src.txz"
     ssh root@vm0 'tar -C / -zxf /tmp/src.txz'
   else
-    revision=$(ssh root@vm0 'uname -v' | \
-      sed -nE 's/.*-n[0-9]+-([0-9a-f]{12,40}):.*/\1/p')
+    revision=$ci_revision
+    if [ -z "$revision" ]; then
+      revision=$(ssh root@vm0 'uname -v' | \
+        sed -nE 's/.*-n[0-9]+-([0-9a-f]{12,40}):.*/\1/p')
+    fi
     test -n "$revision"
     curl --fail -LSs -o ~/src.tar.gz \
       "https://github.com/freebsd/freebsd-src/archive/$revision.tar.gz"
