@@ -30,6 +30,7 @@
 #include <sys/dsl_synctask.h>
 #include <sys/spa.h>
 #include <sys/zap.h>
+#include <sys/zinject.h>
 #include <sys/fs/zfs.h>
 
 #include "zfs_prop.h"
@@ -1297,7 +1298,13 @@ dsl_prop_set_hasrecvd_impl(const char *dsname, zprop_source_t source)
 	spa_t *spa;
 	int error = 0;
 
-	VERIFY0(spa_open(dsname, &spa, FTAG));
+	/*
+	 * zfs_ioc_set_prop() holds no reference on the pool, so it can have
+	 * been exported or destroyed.
+	 */
+	error = spa_open(dsname, &spa, FTAG);
+	if (error != 0)
+		return (error);
 	version = spa_version(spa);
 	spa_close(spa, FTAG);
 
@@ -1310,19 +1317,31 @@ dsl_prop_set_hasrecvd_impl(const char *dsname, zprop_source_t source)
  * Call after successfully receiving properties to ensure that only the first
  * receive on or after SPA_VERSION_RECVD_PROPS blows away local properties.
  */
+/*
+ * Injection point for tests, on entry to dsl_prop_set_hasrecvd() and
+ * dsl_prop_unset_hasrecvd(): "zinject -n dsl_prop:hasrecvd" can delay or
+ * pause the caller here.  An error has no effect.  The caller holds no
+ * reference on the pool, so there is no spa_t to pass; handlers are
+ * matched by the pool part of the dataset's name, and the pool can be
+ * exported while the caller is paused.  The point logs the dataset's
+ * name, so that a test can tell which dataset the caller is paused on.
+ */
 int
 dsl_prop_set_hasrecvd(const char *dsname)
 {
 	int error = 0;
+
+	(void) ZINJECT_POINT_NAME(dsname, "dsl_prop:hasrecvd", NULL);
 	if (!dsl_prop_get_hasrecvd(dsname))
 		error = dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_LOCAL);
 	return (error);
 }
 
-void
+int
 dsl_prop_unset_hasrecvd(const char *dsname)
 {
-	VERIFY0(dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_NONE));
+	(void) ZINJECT_POINT_NAME(dsname, "dsl_prop:hasrecvd", NULL);
+	return (dsl_prop_set_hasrecvd_impl(dsname, ZPROP_SRC_NONE));
 }
 
 int

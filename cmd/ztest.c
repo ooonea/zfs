@@ -3847,6 +3847,13 @@ ztest_split_pool(ztest_ds_t *zd, uint64_t id)
 			continue;
 		}
 		lastlogid = 0;
+
+		/* indirect vdevs left by device removal pass through as is */
+		if (tvd->vdev_ops == &vdev_indirect_ops) {
+			schild[schildren++] = fnvlist_dup(child[c]);
+			continue;
+		}
+
 		VERIFY0(nvlist_lookup_nvlist_array(child[c],
 		    ZPOOL_CONFIG_CHILDREN, &mchild, &mchildren));
 		schild[schildren++] = fnvlist_dup(mchild[0]);
@@ -3880,6 +3887,8 @@ ztest_split_pool(ztest_ds_t *zd, uint64_t id)
 		show_pool_stats(spa);
 		show_pool_stats(spa_lookup("splitp"));
 		spa_namespace_exit(FTAG);
+		/* the detached pool is only needed for the stats above */
+		(void) spa_destroy("splitp");
 		++zs->zs_splits;
 		--zs->zs_mirrors;
 	}
