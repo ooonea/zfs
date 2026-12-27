@@ -2243,6 +2243,25 @@ spa_sync_time_logger(spa_t *spa, uint64_t txg, boolean_t force)
 	dmu_tx_commit(tx);
 }
 
+/*
+ * Set spa_final_txg before the pool is unloaded.  After this, nothing may
+ * dirty a txg past the open txg.
+ */
+static void
+spa_set_final_txg(spa_t *spa)
+{
+	uint64_t txg = spa_last_synced_txg(spa) + 1;
+
+	spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
+	/*
+	 * The open txg is the last txg that may be dirtied.
+	 */
+	if (spa->spa_sync_on)
+		txg = spa_open_txg(spa);
+	spa->spa_final_txg = txg + TXG_DEFER_SIZE;
+	spa_config_exit(spa, SCL_ALL, FTAG);
+}
+
 static void
 spa_unload_sync_time_logger(spa_t *spa)
 {
@@ -2256,8 +2275,7 @@ spa_unload_sync_time_logger(spa_t *spa)
 	dmu_tx_commit(tx);
 
 	/*
-	 * The caller derives spa_final_txg from spa_last_synced_txg, so this
-	 * write has to reach disk before that happens.
+	 * Sync this write before the caller sets spa_final_txg.
 	 */
 	txg_wait_synced(spa_get_dsl(spa), txg);
 }
@@ -2360,10 +2378,7 @@ spa_unload(spa_t *spa)
 			l2arc_spa_rebuild_stop(spa);
 		}
 
-		spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
-		spa->spa_final_txg = spa_last_synced_txg(spa) +
-		    TXG_DEFER_SIZE + 1;
-		spa_config_exit(spa, SCL_ALL, FTAG);
+		spa_set_final_txg(spa);
 	}
 
 	/*
@@ -3301,7 +3316,8 @@ spa_livelist_delete_cb_check(void *arg, zthr_t *z)
 {
 	(void) z;
 	spa_t *spa = arg;
-	return (spa_livelist_delete_check(spa));
+	return (!spa_suspend_async_destroy(spa) &&
+	    spa_livelist_delete_check(spa));
 }
 
 static int
@@ -3351,6 +3367,9 @@ sublist_delete_sync(void *arg, dmu_tx_t *tx)
 	uint64_t key = sda->key;
 	bplist_t *to_free = sda->to_free;
 
+	if (spa_suspend_async_destroy(spa))
+		return;
+
 	bplist_iterate(to_free, delete_blkptr_cb, spa, tx);
 	dsl_deadlist_remove_entry(ll, key, tx);
 }
@@ -3370,6 +3389,9 @@ livelist_delete_sync(void *arg, dmu_tx_t *tx)
 	uint64_t zap_obj = lda->zap_obj;
 	objset_t *mos = spa->spa_meta_objset;
 	uint64_t count;
+
+	if (spa_suspend_async_destroy(spa))
+		return;
 
 	/* free the livelist and decrement the feature count */
 	VERIFY0(zap_remove_int(mos, zap_obj, ll_obj, tx));
@@ -3429,7 +3451,7 @@ spa_livelist_delete_cb(void *arg, zthr_t *z)
 			    (u_longlong_t)ll_obj, (longlong_t)count - 1);
 			VERIFY0(dsl_sync_task(spa_name(spa), NULL,
 			    sublist_delete_sync, &sync_arg, 0,
-			    ZFS_SPACE_CHECK_DESTROY));
+			    ZFS_SPACE_CHECK_NONE));
 		} else {
 			VERIFY3U(err, ==, EINTR);
 		}
@@ -3446,7 +3468,7 @@ spa_livelist_delete_cb(void *arg, zthr_t *z)
 		zfs_dbgmsg("deletion of livelist %llu completed",
 		    (u_longlong_t)ll_obj);
 		VERIFY0(dsl_sync_task(spa_name(spa), NULL, livelist_delete_sync,
-		    &sync_arg, 0, ZFS_SPACE_CHECK_DESTROY));
+		    &sync_arg, 0, ZFS_SPACE_CHECK_NONE));
 	}
 }
 
@@ -6171,6 +6193,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	spa_load_note(spa, "LOADING");
 
 	error = spa_ld_mos_with_trusted_config(spa, type, &update_config_cache);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:trusted-config", NULL);
 	if (error != 0)
 		return (error);
 
@@ -6194,6 +6218,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		 * uberblock to the labels, making the rewind permanent.
 		 */
 		error = spa_ld_checkpoint_rewind(spa);
+		if (error == 0)
+			error = ZINJECT_POINT(spa, "spa_load:checkpoint", NULL);
 		if (error != 0)
 			return (error);
 
@@ -6204,6 +6230,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		spa_ld_prepare_for_reload(spa);
 		spa_load_note(spa, "LOADING checkpointed uberblock");
 		error = spa_ld_mos_with_trusted_config(spa, type, NULL);
+		if (error == 0)
+			error = ZINJECT_POINT(spa, "spa_load:uberblock", NULL);
 		if (error != 0)
 			return (error);
 	}
@@ -6219,6 +6247,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading checkpoint txg");
 	error = spa_ld_read_checkpoint_txg(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:checkpoint-txg", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6232,6 +6262,9 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading indirect vdev metadata");
 	error = spa_ld_open_indirect_vdev_metadata(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa,
+		    "spa_load:indirect-vdev-metadata", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6241,6 +6274,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Checking feature flags");
 	error = spa_ld_check_features(spa, &missing_feat_write);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:missing-feat-write", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6250,6 +6285,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading special MOS directories");
 	error = spa_ld_load_special_directories(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:special-mos-dirs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6258,6 +6295,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading properties");
 	error = spa_ld_get_props(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:properties", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6267,6 +6306,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading AUX vdevs");
 	error = spa_ld_open_aux_vdevs(spa, type);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:load-aux-vdevs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6276,16 +6317,22 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading vdev metadata");
 	error = spa_ld_load_vdev_metadata(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:vdev-metadata", NULL);
 	if (error != 0)
 		goto fail;
 
 	spa_import_progress_set_notes(spa, "Loading dedup tables");
 	error = spa_ld_load_dedup_tables(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:dedup-tables", NULL);
 	if (error != 0)
 		goto fail;
 
 	spa_import_progress_set_notes(spa, "Loading BRT");
 	error = spa_ld_load_brt(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:brt", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6295,6 +6342,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Verifying Log Devices");
 	error = spa_ld_verify_logs(spa, type, ereport);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:verify-log-devs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6318,6 +6367,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Verifying pool data");
 	error = spa_ld_verify_pool_data(spa);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:verify-pool", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6741,6 +6792,7 @@ retry:
 			*spapp = NULL;
 			return (error);
 		}
+		spa_import_os(spa);
 	}
 
 	spa_open_ref(spa, tag);
@@ -7124,7 +7176,7 @@ spa_validate_aux_devs(spa_t *spa, nvlist_t *nvroot, uint64_t crtxg, int mode,
 	nvlist_t **dev;
 	uint_t i, ndev;
 	vdev_t *vd;
-	int error;
+	int error = 0;
 
 	ASSERT(spa_config_held(spa, SCL_ALL, RW_WRITER) == SCL_ALL);
 
@@ -8103,12 +8155,8 @@ spa_export_common(const char *pool, int new_state, nvlist_t **oldconfig,
 		if (spa_should_flush_logs_on_unload(spa))
 			spa_unload_log_sm_flush_all(spa);
 
-		if (new_state != POOL_STATE_UNINITIALIZED && !hardforce) {
-			spa_config_enter(spa, SCL_ALL, FTAG, RW_WRITER);
-			spa->spa_final_txg = spa_last_synced_txg(spa) +
-			    TXG_DEFER_SIZE + 1;
-			spa_config_exit(spa, SCL_ALL, FTAG);
-		}
+		if (new_state != POOL_STATE_UNINITIALIZED && !hardforce)
+			spa_set_final_txg(spa);
 	}
 
 export_spa:
@@ -8899,8 +8947,15 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	} else if (anyraid) {
 		vdev_anyraid_expand(tvd, newvd);
 		vdev_dirty(tvd, VDD_DTL, newvd, txg);
+		/*
+		 * Let this reopen adopt the new child's capacity even when
+		 * autoexpand is disabled, then clear the flag.  Leaving it
+		 * set would let every later open adopt size changes and would
+		 * keep spa_async_remove() from acting on this vdev.
+		 */
 		tvd->vdev_expanding = B_TRUE;
 		vdev_reopen(tvd);
+		tvd->vdev_expanding = B_FALSE;
 		spa->spa_ccw_fail_time = 0;
 		spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
 	} else {
@@ -9532,6 +9587,16 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 		return (spa_vdev_exit(spa, NULL, txg, error));
 	}
 
+	/*
+	 * The new pool would inherit the removal from the MOS, but not the
+	 * state of the vdev being removed: its top-level vdev there is a
+	 * leaf split off the mirror.
+	 */
+	if (spa->spa_vdev_removal != NULL) {
+		return (spa_vdev_exit(spa, NULL, txg,
+		    ZFS_ERR_DEVRM_IN_PROGRESS));
+	}
+
 	/* clear the log and flush everything up to now */
 	activate_slog = spa_passivate_log(spa);
 	(void) spa_vdev_config_exit(spa, NULL, txg, 0, FTAG);
@@ -9600,10 +9665,26 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 			}
 		}
 
-		/* deal with indirect vdevs */
-		if (spa->spa_root_vdev->vdev_child[c]->vdev_ops ==
-		    &vdev_indirect_ops)
+		/*
+		 * The new pool takes an indirect vdev's entry as it is, so
+		 * it must be that vdev's own config, not that of the mirror
+		 * it was before its removal completed.
+		 */
+		vdev_t *tvd = spa->spa_root_vdev->vdev_child[c];
+		if (tvd->vdev_ops == &vdev_indirect_ops) {
+			const char *type;
+			uint64_t guid;
+
+			if (nvlist_lookup_string(child[c], ZPOOL_CONFIG_TYPE,
+			    &type) != 0 ||
+			    strcmp(type, VDEV_TYPE_INDIRECT) != 0 ||
+			    nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_GUID,
+			    &guid) != 0 || guid != tvd->vdev_guid) {
+				error = SET_ERROR(EINVAL);
+				break;
+			}
 			continue;
+		}
 
 		/* which disk is going to be split? */
 		if (nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_GUID,

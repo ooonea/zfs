@@ -3,8 +3,9 @@
 ######################################################################
 # 3) install dependencies for compiling and loading
 #
-# qemu-3-deps-vm.sh [--poweroff] OS_NAME [FEDORA_VERSION]
+# qemu-3-deps-vm.sh [--mitigations] [--poweroff] OS_NAME [FEDORA_VERSION]
 #
+# --mitigations: Enable security mitigations in kernel (off by default)
 # --poweroff: Power off the VM after installing dependencies
 # OS_NAME: OS name (like 'fedora41')
 # FEDORA_VERSION: (optional) Experimental Fedora kernel version, like "6.14" to
@@ -171,6 +172,12 @@ function install_fedora_experimental_kernel {
   sudo dnf -y copr disable @kernel-vanilla/mainline
 }
 
+MITIGATIONS="off"
+if [ "$1" == "--mitigations" ] ; then
+        MITIGATIONS="on"
+        shift
+fi
+
 POWEROFF=""
 if [ "$1" == "--poweroff" ] ; then
         POWEROFF=1
@@ -319,14 +326,28 @@ EOF
 esac
 echo "##[endgroup]"
 
+# Don't run any scheduled jobs in the test VMs, nothing here needs them.
+# They can break tests.  On FreeBSD, cron runs "periodic daily" at 03:01,
+# whose security checks run find(1) with every mounted ufs and zfs file
+# system as a root.  On FreeBSD 16, find opens all its root directories at
+# the start, so the test pools stay busy for the whole run (half a minute
+# or more) and "zpool export" fails.
+echo "##[group]Disable scheduled jobs"
+"$(dirname "${BASH_SOURCE[0]}")/qemu-no-jobs-vm.sh" disable
+echo "##[endgroup]"
+
 # Setup Kernel cmdline
 CMDLINE="console=tty0 console=ttyS0,115200n8"
 CMDLINE="$CMDLINE selinux=0"
 CMDLINE="$CMDLINE random.trust_cpu=on"
 CMDLINE="$CMDLINE no_timer_check"
-if [[ "$1" != *-mitigations* ]]; then
+if [[ "$MITIGATIONS" == "off"  ]]; then
+  echo "Mitigations are off"
   CMDLINE="$CMDLINE mitigations=off"
+else
+  echo "Mitigations are on"
 fi
+
 case "$1" in
   almalinux*|centos*|fedora*)
     GRUB_CFG="/boot/grub2/grub.cfg"

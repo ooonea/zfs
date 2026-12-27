@@ -2084,10 +2084,10 @@ vdev_open_children_impl(vdev_t *vd, cred_t *cred,
     vdev_open_children_func_t *open_func)
 {
 	int children = vd->vdev_children;
+	boolean_t nonrot = B_TRUE;
 
 	taskq_t *tq = taskq_create("vdev_open", children, minclsyspri,
 	    children, children, TASKQ_PREPOPULATE);
-	vd->vdev_nonrot = B_TRUE;
 
 	for (int c = 0; c < children; c++) {
 		vdev_t *cvd = vd->vdev_child[c];
@@ -2110,15 +2110,20 @@ vdev_open_children_impl(vdev_t *vd, cred_t *cred,
 
 	if (tq != NULL)
 		taskq_wait(tq);
+
+	/*
+	 * Aggregate over all the opened children, not only this subset, so
+	 * that consecutive subset opens accumulate.
+	 */
 	for (int c = 0; c < children; c++) {
 		vdev_t *cvd = vd->vdev_child[c];
 
-		if (open_func(cvd) == B_FALSE ||
-		    cvd->vdev_state <= VDEV_STATE_FAULTED)
+		if (cvd->vdev_state <= VDEV_STATE_FAULTED)
 			continue;
-		vd->vdev_nonrot &= cvd->vdev_nonrot;
+		nonrot &= cvd->vdev_nonrot;
 		vd->vdev_has_trim |= cvd->vdev_has_trim;
 	}
+	vd->vdev_nonrot = nonrot;
 
 	if (tq != NULL)
 		taskq_destroy(tq);
@@ -3406,13 +3411,19 @@ vdev_dtl_should_excise(vdev_t *vd, boolean_t rebuild_done)
 		 * was resilvering for the whole scan.  A device attached
 		 * later was not, and is not eligible for excision.  The scan
 		 * covers txgs before scn_max_txg; the rest of the DTL stays
-		 * for a later scan.  A scan resumed from disk may come from
-		 * an older release that did not cap scn_max_txg, so it keeps
-		 * the older rule: the whole DTL must be below scn_max_txg.
+		 * for a later scan.
+		 *
+		 * Any scan covered a DTL that ends by scn_max_txg, though,
+		 * and that is the only rule for a scan resumed from disk,
+		 * which may come from an older release that did not cap
+		 * scn_max_txg.  It also covers a device attached after
+		 * scn_max_txg: after a resilver whose repair writes to it
+		 * failed, its DTL is just those blocks' birth txgs, all
+		 * before the attach, and the next resilver ends there.
 		 */
-		if (scn->scn_max_txg_capped ?
-		    vd->vdev_resilver_txg <= scnp->scn_max_txg :
-		    vdev_dtl_max(vd) <= scnp->scn_max_txg) {
+		if (vdev_dtl_max(vd) <= scnp->scn_max_txg ||
+		    (scn->scn_max_txg_capped &&
+		    vd->vdev_resilver_txg <= scnp->scn_max_txg)) {
 			ASSERT3U(scnp->scn_min_txg, <=, vdev_dtl_min(vd));
 			return (B_TRUE);
 		}
@@ -3771,6 +3782,29 @@ vdev_create_link_zap(vdev_t *vd, dmu_tx_t *tx)
 	return (zap);
 }
 
+/*
+ * A removal-driven config sync must not start optional MOS updates after
+ * backing devices have become unavailable.
+ */
+static boolean_t
+vdev_tree_usable_for_root_zap(vdev_t *vd)
+{
+	/* Holes and indirect vdevs have no backing device to check. */
+	if (vd->vdev_ops == &vdev_hole_ops ||
+	    vd->vdev_ops == &vdev_indirect_ops)
+		return (B_TRUE);
+	if (!vdev_readable(vd) || vd->vdev_remove_wanted)
+		return (B_FALSE);
+	if (vd->vdev_ops->vdev_op_leaf)
+		return (vdev_writeable(vd));
+
+	for (uint64_t i = 0; i < vd->vdev_children; i++) {
+		if (!vdev_tree_usable_for_root_zap(vd->vdev_child[i]))
+			return (B_FALSE);
+	}
+	return (B_TRUE);
+}
+
 void
 vdev_construct_zaps(vdev_t *vd, dmu_tx_t *tx)
 {
@@ -3787,8 +3821,15 @@ vdev_construct_zaps(vdev_t *vd, dmu_tx_t *tx)
 				vdev_zap_allocation_data(vd, tx);
 		}
 	}
+	/*
+	 * Degraded/offlined pools stay enabled but inactive; root properties
+	 * return EINVAL until a healthy config sync initializes the root ZAP.
+	 * Already-active features still require their metadata to be present.
+	 */
 	if (vd->vdev_ops == &vdev_root_ops && vd->vdev_root_zap == 0 &&
-	    spa_feature_is_enabled(vd->vdev_spa, SPA_FEATURE_AVZ_V2)) {
+	    spa_feature_is_enabled(vd->vdev_spa, SPA_FEATURE_AVZ_V2) &&
+	    (spa_feature_is_active(vd->vdev_spa, SPA_FEATURE_AVZ_V2) ||
+	    vdev_tree_usable_for_root_zap(vd))) {
 		if (!spa_feature_is_active(vd->vdev_spa, SPA_FEATURE_AVZ_V2))
 			spa_feature_incr(vd->vdev_spa, SPA_FEATURE_AVZ_V2, tx);
 		vd->vdev_root_zap = vdev_create_link_zap(vd, tx);
@@ -4977,7 +5018,9 @@ vdev_offline(spa_t *spa, uint64_t guid, uint64_t flags)
 /*
  * Clear the error counts associated with this vdev.  Unlike vdev_online() and
  * vdev_offline(), we assume the spa config is locked.  We also clear all
- * children.  If 'vd' is NULL, then the user wants to clear all vdevs.
+ * children.  If 'vd' is NULL, then the user wants to clear all vdevs,
+ * cache devices included.  Available hot spares are skipped: they do no
+ * I/O, and zpool(8) neither faults nor clears them.
  */
 void
 vdev_clear(spa_t *spa, vdev_t *vd)
@@ -4986,8 +5029,13 @@ vdev_clear(spa_t *spa, vdev_t *vd)
 
 	ASSERT(spa_config_held(spa, SCL_STATE_ALL, RW_WRITER) == SCL_STATE_ALL);
 
-	if (vd == NULL)
-		vd = rvd;
+	if (vd == NULL) {
+		vdev_clear(spa, rvd);
+		/* Cache devices are not children of the root vdev. */
+		for (int i = 0; i < spa->spa_l2cache.sav_count; i++)
+			vdev_clear(spa, spa->spa_l2cache.sav_vdevs[i]);
+		return;
+	}
 
 	vd->vdev_stat.vs_read_errors = 0;
 	vd->vdev_stat.vs_write_errors = 0;

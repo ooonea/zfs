@@ -522,9 +522,15 @@ function verify_userprop
 
 	typeset stamp=${perm}.${user}.$RANDOM
 
+	# Only a value set on $dtst itself shows that the user could set
+	# it: $dtst may inherit "$user:ts" from a parent, even with this
+	# same stamp, and may keep a local value from an earlier check.
+	# Clear the local value, then read back only a local one.
+	log_must zfs inherit "$user:ts" $dtst
 	user_run $user zfs set "$user:ts=$stamp" $dtst
 	sync_pool ${dtst%%/*}
-	if [[ $stamp != $(get_prop "$user:ts" $dtst) ]]; then
+	if [[ $stamp != $(zfs get -Hpo value -s local "$user:ts" $dtst) ]]
+	then
 		return 1
 	fi
 
@@ -1282,8 +1288,8 @@ function verify_fs_aedsx
 
 	# Linux requires CAP_SYS_ADMIN to change per-mount flags.
 	if is_linux && [[ $perm == @(atime|devices|exec|setuid) ]] &&
-	    ismounted $fs; then
-		log_must zfs unmount $fs
+	    ismounted "$fs"; then
+		log_must zfs unmount "$fs"
 		remount=true
 	fi
 
@@ -1297,7 +1303,7 @@ function verify_fs_aedsx
 	fi
 	log_note "$user zfs set $perm=${modes[$n]} $fs"
 	user_run $user zfs set $perm=${modes[$n]} $fs
-	$remount && log_must zfs mount $fs
+	$remount && log_must zfs mount "$fs"
 	if [[ ${modes[$n]} != $(get_prop $perm $fs) ]]; then
 		return 1
 	fi

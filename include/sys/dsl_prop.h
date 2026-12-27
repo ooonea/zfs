@@ -71,6 +71,9 @@ boolean_t dsl_prop_hascb(struct dsl_dataset *ds);
 
 int dsl_prop_get(const char *ddname, const char *propname,
     int intsz, int numints, void *buf, char *setpoint);
+/* The effective property is set on this dataset, locally or as received. */
+boolean_t dsl_prop_setpoint_is_direct(const char *dsname,
+    const char *setpoint);
 int dsl_prop_get_integer(const char *ddname, const char *propname,
     uint64_t *valuep, char *setpoint);
 int dsl_prop_get_all(objset_t *os, nvlist_t **nvp);
@@ -104,7 +107,7 @@ int dsl_prop_predict(dsl_dir_t *dd, const char *propname,
 /* flag first receive on or after SPA_VERSION_RECVD_PROPS */
 boolean_t dsl_prop_get_hasrecvd(const char *dsname);
 int dsl_prop_set_hasrecvd(const char *dsname);
-void dsl_prop_unset_hasrecvd(const char *dsname);
+int dsl_prop_unset_hasrecvd(const char *dsname);
 
 void dsl_prop_nvlist_add_uint64(nvlist_t *nv, zfs_prop_t prop, uint64_t value);
 void dsl_prop_nvlist_add_string(nvlist_t *nv,

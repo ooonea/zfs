@@ -173,7 +173,6 @@
 int
 zfs_open(struct inode *ip, int mode, int flag, cred_t *cr)
 {
-	(void) cr;
 	znode_t	*zp = ITOZ(ip);
 	zfsvfs_t *zfsvfs = ITOZSB(ip);
 	int error;
@@ -184,6 +183,20 @@ zfs_open(struct inode *ip, int mode, int flag, cred_t *cr)
 	/* Honor ZFS_APPENDONLY file attribute */
 	if (blk_mode_is_open_write(mode) && (zp->z_pflags & ZFS_APPENDONLY) &&
 	    ((flag & O_APPEND) == 0)) {
+		zfs_exit(zfsvfs, FTAG);
+		return (SET_ERROR(EPERM));
+	}
+
+	/*
+	 * Honor the DOS read-only attribute (ZFS_READONLY) as if the ACL did
+	 * not grant write access, so a privileged caller may still write, as
+	 * on FreeBSD.  The VFS only checks the mode bits, and zfs_write()
+	 * deliberately lets the attribute through so that descriptors opened
+	 * before it was set stay writable, so the open is where it must be
+	 * enforced.  It is ignored for directories.
+	 */
+	if (blk_mode_is_open_write(mode) && (zp->z_pflags & ZFS_READONLY) &&
+	    !S_ISDIR(ip->i_mode) && secpolicy_vnode_write_override(cr, ip)) {
 		zfs_exit(zfsvfs, FTAG);
 		return (SET_ERROR(EPERM));
 	}
@@ -1983,6 +1996,11 @@ next:
  *			  If ATTR_XVATTR set, then optional attrs are being set
  *		flags	- ATTR_UTIME set if non-default time values provided.
  *			- ATTR_NOACLCHECK (CIFS context only).
+ *			- ATTR_NOSETIDCHECK (a mode that goes with a POSIX
+ *			  ACL, which the caller was allowed to set: the
+ *			  set-id policy of chmod(2) is not applied).
+ *			- ATTR_NOZIL (the change is not written to the
+ *			  intent log).
  *		cr	- credentials of caller.
  *		idmap	- idmap of the mount
  *
@@ -2156,8 +2174,11 @@ top:
 		 * Log the size change as TX_TRUNCATE under the range lock
 		 * that covers it, not in TX_SETATTR below: a write logged in
 		 * between would be cut off when TX_SETATTR is replayed.
+		 * Not while replaying TX_SETATTR: zfs_freesp() would mark the
+		 * record replayed in a txg that can sync before the one that
+		 * sets the other attributes.
 		 */
-		err = zfs_freesp(zp, vap->va_size, 0, 0, TRUE);
+		err = zfs_freesp(zp, vap->va_size, 0, 0, !zfsvfs->z_replay);
 		if (err)
 			goto out3;
 	}
@@ -2330,10 +2351,12 @@ top:
 	if (mask & ATTR_MODE) {
 		if (zfs_zaccess_idmap(zp, ACE_WRITE_ACL, 0, skipaclchk, cr,
 		    idmap) == 0) {
-			err = secpolicy_setid_setsticky_clear(ip, vap,
-			    &oldva, cr, idmap, zfs_i_user_ns(ip));
-			if (err)
-				goto out3;
+			if (!(flags & ATTR_NOSETIDCHECK)) {
+				err = secpolicy_setid_setsticky_clear(ip, vap,
+				    &oldva, cr, idmap, zfs_i_user_ns(ip));
+				if (err)
+					goto out3;
+			}
 			trim_mask |= ATTR_MODE;
 		} else {
 			need_policy = TRUE;
@@ -2675,8 +2698,10 @@ top:
 
 		if (log_mask & ATTR_SIZE)
 			log_mask = (log_mask & ~ATTR_SIZE) | ATTR_MTIME;
-		zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap, log_mask,
-		    fuidp);
+		if (!(flags & ATTR_NOZIL)) {
+			zfs_log_setattr(zilog, tx, TX_SETATTR, zp, vap,
+			    log_mask, fuidp);
+		}
 		/*
 		 * ATTR_MODE bumps via zfs_aclset_common -> tstamp_update_setup.
 		 */
@@ -4000,6 +4025,22 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	 * was in fact not skipped and should not be counted as if it were.
 	 */
 	wbc->pages_skipped--;
+
+	/*
+	 * A truncate may have shrunk the file while the page was unlocked.
+	 * It sets z_size under the range lock, but drops the page from the
+	 * page cache only after releasing the lock.
+	 */
+	offset = zp->z_size;
+	if (pgoff >= offset) {
+		unlock_page(pp);
+		zfs_rangelock_exit(lr);
+		zfs_exit(zfsvfs, FTAG);
+		return (0);
+	}
+	if (pgoff + pglen > offset)
+		pglen = offset - pgoff;
+
 	set_page_writeback(pp);
 	unlock_page(pp);
 
@@ -4087,7 +4128,7 @@ zfs_putpage(struct inode *ip, struct page *pp, struct writeback_control *wbc,
 	 * question is whether it will be us, or zpl_writepages().
 	 */
 	zfs_log_write(zfsvfs->z_log, tx, TX_WRITE, zp, pgoff, pglen, for_sync,
-	    B_FALSE, for_sync ? zfs_putpage_commit_cb : NULL, pp);
+	    B_FALSE, B_FALSE, for_sync ? zfs_putpage_commit_cb : NULL, pp);
 
 	if (!for_sync) {
 		/*

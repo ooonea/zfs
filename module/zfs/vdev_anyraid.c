@@ -328,7 +328,8 @@ child_read(zio_t *zio, vdev_t *vd, int header, uint64_t reloff, uint64_t size,
  * Reads the tile map of copy 'mapping' of cvd, map_length bytes long, into
  * map_abds[], one SPA_MAXBLOCKSIZE buffer per block, each checked against its
  * checksum in 'header'.  The tile map is 64 MiB and the largest I/O 16 MiB, so
- * it takes up to 4 reads.  The caller frees the buffers, also on error.
+ * it takes up to 4 reads; a longer map_length, or one that is not a whole
+ * number of entries, is invalid.  The caller frees the buffers, also on error.
  */
 int
 vdev_anyraid_read_map(vdev_t *cvd, int mapping, anyraid_header_t *header,
@@ -337,6 +338,11 @@ vdev_anyraid_read_map(vdev_t *cvd, int mapping, anyraid_header_t *header,
 	spa_t *spa = cvd->vdev_spa;
 	uint64_t ashift = cvd->vdev_top->vdev_ashift;
 	uint64_t header_size = VDEV_ANYRAID_MAP_HEADER_SIZE(ashift);
+
+	if (map_length > VDEV_ANYRAID_MAP_SIZE ||
+	    map_length % sizeof (anyraid_map_entry_t) != 0)
+		return (SET_ERROR(EINVAL));
+
 	zio_t *rio = zio_root(spa, NULL, NULL, flags);
 	uint_t num_maps = (((int64_t)map_length - 1) / SPA_MAXBLOCKSIZE) + 1;
 
@@ -483,11 +489,28 @@ vdev_anyraid_open_mappings(vdev_t *cvd, avl_tree_t *tree)
 		header->ah_txg = written_txg;
 
 		nvlist_t *nvl = header->ah_nvl;
+		uint64_t tile_size;
+		uint32_t map_length;
 		if (!nvlist_exists(nvl, VDEV_ANYRAID_HEADER_DISK) ||
-		    !nvlist_exists(nvl, VDEV_ANYRAID_HEADER_TILE_SIZE) ||
-		    !nvlist_exists(nvl, VDEV_ANYRAID_HEADER_LENGTH)) {
+		    nvlist_lookup_uint64(nvl, VDEV_ANYRAID_HEADER_TILE_SIZE,
+		    &tile_size) != 0 ||
+		    nvlist_lookup_uint32(nvl, VDEV_ANYRAID_HEADER_LENGTH,
+		    &map_length) != 0) {
 			free_header(header, header_size);
 			error = SET_ERROR(EINVAL);
+			continue;
+		}
+		/*
+		 * A tile holds a block of the largest size, no block crosses
+		 * one, and 2^16 of them fit in 64 bits.
+		 */
+		if (tile_size < SPA_MAXBLOCKSIZE || !ISP2(tile_size) ||
+		    tile_size > UINT64_MAX / VDEV_ANYRAID_MAX_TPD) {
+			free_header(header, header_size);
+			error = SET_ERROR(EINVAL);
+			zfs_dbgmsg("Anyraid header %d on vdev %s: invalid "
+			    "tile size %llu", i, cvd->vdev_path,
+			    (u_longlong_t)tile_size);
 			continue;
 		}
 
@@ -646,6 +669,12 @@ loop:
 		if (checkpoint_rb && cur_tile > var->vd_checkpoint_tile &&
 		    pat_cnt == 0)
 			break;
+		/* Bounding tile numbers also keeps skips from wrapping them. */
+		if (pat_cnt == 0 && cur_tile >= VDEV_ANYRAID_MAX_TILES) {
+			zfs_dbgmsg("Invalid tile %u", cur_tile);
+			error = SET_ERROR(EINVAL);
+			break;
+		}
 
 		int next_map = off / SPA_MAXBLOCKSIZE;
 		if (map != next_map) {
@@ -683,6 +712,24 @@ loop:
 			case AMET_LOC: {
 				anyraid_map_loc_entry_t *amle =
 				    &entry->ame_u.ame_amle;
+				uint32_t disk = amle_get_disk(amle);
+				if (disk >= vd->vdev_children) {
+					zfs_dbgmsg("Invalid disk %u of %llu",
+					    disk,
+					    (u_longlong_t)vd->vdev_children);
+					error = SET_ERROR(EINVAL);
+					off = map_length;
+					break;
+				}
+				uint32_t offset = amle_get_offset(amle);
+				if (offset >= (*child_capacities)[disk]) {
+					zfs_dbgmsg("Invalid offset %u of %d on "
+					    "disk %u", offset,
+					    (*child_capacities)[disk], disk);
+					error = SET_ERROR(EINVAL);
+					off = map_length;
+					break;
+				}
 				create_tile_entry(var, amle,
 				    &pat_cnt, &at, &cur_tile);
 				break;
@@ -692,6 +739,10 @@ loop:
 				error = SET_ERROR(ENOTSUP);
 				off = map_length;
 		}
+	}
+	if (error == 0 && pat_cnt != 0) {
+		zfs_dbgmsg("Map ends inside tile %u", cur_tile - 1);
+		error = SET_ERROR(EINVAL);
 	}
 	if (map_buf)
 		abd_return_buf(map_abds[map], map_buf, abd_length);
@@ -730,6 +781,22 @@ loop:
 	for (int c = 0; c < vd->vdev_children; c++) {
 		vdev_t *cvd = vd->vdev_child[c];
 
+		/*
+		 * The child was opened before the tile size was known, so
+		 * vdev_open() could not check it against the tiles the map
+		 * records for it.  A device that shrank, or was reused after
+		 * the map was written, can hold fewer of them, or none: fail
+		 * it as vdev_open() fails a device below its min_asize.
+		 */
+		if (cvd->vdev_open_error == 0 && cvd->vdev_asize <
+		    VDEV_ANYRAID_TOTAL_MAP_SIZE +
+		    (*child_capacities)[c] * tile_size) {
+			vdev_dbgmsg(cvd, "too small for its %d anyraid tiles",
+			    (*child_capacities)[c]);
+			vdev_set_state(cvd, B_TRUE, VDEV_STATE_CANT_OPEN,
+			    VDEV_AUX_BAD_LABEL);
+			cvd->vdev_open_error = SET_ERROR(EINVAL);
+		}
 		if (cvd->vdev_open_error != 0) {
 			lasterror = cvd->vdev_open_error;
 			numerrors++;
@@ -737,10 +804,14 @@ loop:
 		}
 	}
 
-	if (numerrors > var->vd_nparity)
+	if (numerrors > var->vd_nparity) {
 		vd->vdev_stat.vs_aux = VDEV_AUX_NO_REPLICAS;
-	else
+		kmem_free(*child_capacities, sizeof (**child_capacities) *
+		    count);
+		*child_capacities = NULL;
+	} else {
 		lasterror = 0;
+	}
 
 out:
 	{
@@ -1118,8 +1189,9 @@ vdev_anyraid_mirror_start(zio_t *zio, anyraid_tile_t *tile)
 		mc->mc_vd = cvd;
 		mc->mc_offset = VDEV_ANYRAID_START_OFFSET +
 		    atn->atn_offset * rsize + zio->io_offset % rsize;
-		ASSERT3U(mc->mc_offset, <, cvd->vdev_psize -
-		    VDEV_LABEL_END_SIZE);
+		/* A child that failed to open may be too small for it */
+		ASSERT(vdev_is_dead(cvd) || mc->mc_offset <
+		    cvd->vdev_psize - VDEV_LABEL_END_SIZE);
 		mm->mm_rebuilding = mc->mc_rebuilding = B_FALSE;
 		atn = list_next(&tile->at_list, atn);
 	}
@@ -1155,6 +1227,101 @@ vdev_anyraid_child_done(zio_t *zio)
 	pio->io_error = zio_worst_error(pio->io_error, zio->io_error);
 }
 
+/*
+ * How many more stripes of the given width the free tiles can form, with at
+ * most one tile per child in each stripe: the largest k for which the sum of
+ * MIN(nfree[c], k) is at least width * k.  That is needed, as a child gives
+ * at most one tile to each of k stripes, and enough, as dealing the tiles out
+ * one child after the other, round-robin over the k stripes, never puts two
+ * tiles of a child in one stripe.  Taking the children with the most free
+ * tiles, as the allocator and calculate_asize() do, forms that many stripes.
+ */
+static uint64_t
+anyraid_free_stripes(const uint64_t *nfree, int children, uint_t width)
+{
+	uint64_t lo = 0;
+	uint64_t hi = 0;
+	for (int c = 0; c < children; c++)
+		hi += nfree[c];
+	hi /= width;
+	while (lo < hi) {
+		uint64_t mid = (lo + hi + 1) / 2;
+		uint64_t sum = 0;
+		for (int c = 0; c < children; c++)
+			sum += MIN(nfree[c], mid);
+		if (sum >= width * mid)
+			lo = mid;
+		else
+			hi = mid - 1;
+	}
+	return (lo);
+}
+
+/*
+ * Pick the children of a new tile when some children cannot be written.
+ * The asize assumes that the free tiles can still form every stripe left to
+ * map, which taking the children with the most free tiles always keeps true.
+ * Use as few unwriteable children as possible while keeping that true: a
+ * choice is taken only if the free tiles left after it can still form every
+ * stripe left to map.  For a given number of unwriteable children, the
+ * writeable and the unwriteable children with the most free tiles leave at
+ * least as many stripes as any other choice, so they are the only ones to
+ * try.  Returns B_FALSE when every child is writeable or no choice keeps the
+ * stripes.
+ */
+static boolean_t
+anyraid_pick_writeable(vdev_t *vd, vdev_anyraid_node_t **vans, uint_t width)
+{
+	vdev_anyraid_t *var = vd->vdev_tsd;
+	int children = vd->vdev_children;
+	int c;
+
+	for (c = 0; c < children; c++) {
+		if (!vdev_writeable(vd->vdev_child[c]))
+			break;
+	}
+	if (c == children)
+		return (B_FALSE);
+
+	uint64_t *nfree = kmem_alloc(sizeof (*nfree) * children, KM_SLEEP);
+	vdev_anyraid_node_t **live = kmem_alloc(sizeof (*live) * children,
+	    KM_SLEEP);
+	vdev_anyraid_node_t **dead = kmem_alloc(sizeof (*dead) * children,
+	    KM_SLEEP);
+	uint_t nlive = 0;
+	uint_t ndead = 0;
+	for (vdev_anyraid_node_t *van = avl_first(&var->vd_children_tree);
+	    van != NULL; van = AVL_NEXT(&var->vd_children_tree, van)) {
+		int32_t left = van->van_capacity - van->van_next_offset;
+		nfree[van->van_id] = MAX(left, 0);
+		if (left <= 0)
+			continue;
+		if (vdev_writeable(vd->vdev_child[van->van_id]))
+			live[nlive++] = van;
+		else
+			dead[ndead++] = van;
+	}
+
+	boolean_t picked = B_FALSE;
+	uint64_t before = anyraid_free_stripes(nfree, children, width);
+	uint_t d = nlive < width ? width - nlive : 0;
+	for (; before > 0 && !picked && d <= MIN(width, ndead); d++) {
+		for (uint_t i = 0; i < width; i++) {
+			vans[i] = i < width - d ? live[i] :
+			    dead[i - (width - d)];
+			nfree[vans[i]->van_id]--;
+		}
+		picked = anyraid_free_stripes(nfree, children, width) ==
+		    before - 1;
+		for (uint_t i = 0; i < width; i++)
+			nfree[vans[i]->van_id]++;
+	}
+	kmem_free(dead, sizeof (*dead) * children);
+	kmem_free(live, sizeof (*live) * children);
+	kmem_free(nfree, sizeof (*nfree) * children);
+	return (picked);
+}
+
 static anyraid_tile_t *
 vdev_anyraid_map_impl(vdev_t *vd, uint64_t tile_id, avl_index_t where)
 {
@@ -1168,25 +1335,10 @@ vdev_anyraid_map_impl(vdev_t *vd, uint64_t tile_id, avl_index_t where)
 	uint_t width = var->vd_nparity + 1;
 	vdev_anyraid_node_t **vans = kmem_alloc(sizeof (*vans) * width,
 	    KM_SLEEP);
+	boolean_t picked = anyraid_pick_writeable(vd, vans, width);
 	for (int i = 0; i < width; i++) {
-		boolean_t try_hard = B_FALSE;
-		vdev_anyraid_node_t *van;
-retry:
-		van = avl_first(&var->vd_children_tree);
-		while (!try_hard && van) {
-			vdev_t *cvd = vd->vdev_child[van->van_id];
-			if (!vdev_writeable(cvd))
-				van = AVL_NEXT(&var->vd_children_tree,
-				    van);
-			else
-				break;
-		}
-		if ((!van || van->van_next_offset >=
-		    van->van_capacity) && !try_hard) {
-			try_hard = B_TRUE;
-			goto retry;
-		}
-		vans[i] = van;
+		if (!picked)
+			vans[i] = avl_first(&var->vd_children_tree);
 		ASSERT(vans[i] && vans[i]->van_next_offset <
 		    vans[i]->van_capacity);
 		avl_remove(&var->vd_children_tree, vans[i]);

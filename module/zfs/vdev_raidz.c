@@ -2494,7 +2494,7 @@ vdev_raidz_min_attach_size(vdev_t *vd)
  *
  * In vdev_child_slow_outlier() it looks for outliers based on disk
  * latency from the most recent child reads.  Here we're checking if,
- * over time, a disk has has been an outlier too many times and is
+ * over time, a disk has been an outlier too many times and is
  * now in a sit out period.
  */
 boolean_t
@@ -4041,7 +4041,7 @@ vdev_raidz_io_done_unrecoverable(zio_t *zio)
 			raidz_col_t *rc = &rr->rr_col[c];
 			vdev_t *cvd = zio->io_vd->vdev_child[rc->rc_devidx];
 
-			if (rc->rc_error != 0)
+			if (rc->rc_error != 0 || rc->rc_size == 0)
 				continue;
 
 			zio_bad_cksum_t zbc;
@@ -5148,6 +5148,12 @@ io_error_exit:
 }
 
 static boolean_t
+raidz_reflow_cancelled(void *arg)
+{
+	return (zthr_iscancelled(arg));
+}
+
+static boolean_t
 spa_raidz_expand_thread_check(void *arg, zthr_t *zthr)
 {
 	(void) zthr;
@@ -5282,6 +5288,20 @@ spa_raidz_expand_thread(void *arg, zthr_t *zthr)
 			 * while calling dmu_tx_assign().
 			 */
 			spa_config_exit(spa, SCL_CONFIG, FTAG);
+
+			/*
+			 * Injection point for tests, before each copy:
+			 * "zinject -n raidz_expand:reflow" can delay or pause
+			 * the reflow here.  An error has no effect.  A pause
+			 * ends if we are cancelled (by an export), and we then
+			 * copy nothing more.
+			 */
+			if (ZINJECT_POINT_STOP(spa, "raidz_expand:reflow",
+			    raidz_reflow_cancelled, zthr, NULL)) {
+				spa_config_enter(spa, SCL_CONFIG, FTAG,
+				    RW_READER);
+				continue;
+			}
 
 			/*
 			 * If requested, pause the reflow when the amount
