@@ -173,7 +173,7 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
 tags = ['functional', 'fault']
 
 [tests/functional/features/large_dnode:Linux]
-tests = ['large_dnode_002_pos', 'large_dnode_006_pos', 'large_dnode_008_pos']
+tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/getfsuuid:Linux]
@@ -207,7 +207,7 @@ tags = ['functional', 'luks']
 [tests/functional/mmap:Linux]
 tests = ['mmap_fadvise_readahead_subpage', 'mmap_fadvise_readahead_writer',
     'mmap_fadvise_readahead_zero_partial', 'mmap_libaio_001_pos',
-    'mmap_sync_001_pos', 'mmap_sync_error']
+    'mmap_sync_001_pos', 'mmap_sync_error', 'mmap_sync_truncate']
 tags = ['functional', 'mmap']
 
 [tests/functional/mmp:Linux]
@@ -312,3 +312,9 @@ tags = ['functional', 'zvol', 'zvol_misc']
 tests = ['idmap_mount_001', 'idmap_mount_002', 'idmap_mount_003',
     'idmap_mount_004', 'idmap_mount_005']
 tags = ['functional', 'idmap_mount']
+
+[tests/unit/libtest:Linux]
+tests = ['get_debug_device']
+pre =
+post =
+tags = ['unit', 'libtest']

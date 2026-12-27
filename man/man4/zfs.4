@@ -16,7 +16,7 @@
 .\" Copyright (c) 2026, Mateusz Piotrowski <0mp@FreeBSD.org>
 .\" Copyright (c) 2026, TrueNAS.
 .\"
-.Dd September 9, 2026
+.Dd December 22, 2026
 .Dt ZFS 4
 .Os
 .
@@ -295,15 +295,6 @@ This option is used by the test suite to facilitate testing.
 For blocks that could be forced to be a gang block (due to
 .Sy metaslab_force_ganging ) ,
 force this many of them to be gang blocks.
-.
-.It Sy metaslab_verify_weight_delay_ms Ns = Ns Sy 0 Ns ms Pq uint
-When non-zero and
-.Sy zfs_flags
-includes
-.Sy ZFS_DEBUG_METASLAB_VERIFY ,
-delay the verification of an active metaslab's weight during a log space map
-flush by this many milliseconds.
-This option is used by the test suite to trigger race conditions.
 .
 .It Sy brt_zap_prefetch Ns = Ns Sy 1 Ns | Ns 0 Pq int
 Controls prefetching BRT records for blocks which are going to be cloned.
@@ -787,6 +778,9 @@ size.
 Sizes higher than 128KiB will be clamped to 128KiB unless the
 .Sy large_microzap
 feature is enabled.
+.
+.It Sy zap_tiny_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
+Allow promotion of MicroZAP directories to TinyZAP.
 .
 .It Sy zap_shrink_enabled Ns = Ns Sy 1 Ns | Ns 0 Pq int
 If set, adjacent empty ZAP blocks will be collapsed, reducing disk space.
@@ -2640,6 +2634,24 @@ Note: This currently only works with RAID-Z and dRAID.
 Maximum size of TRIM command.
 Larger ranges will be split into chunks no larger than this value before
 issuing.
+.
+.It Sy zfs_trim_align_shift Ns = Ns Sy 0 Pq uint
+When non-zero, round the start of each TRIM up and its end down to a multiple
+of
+.Sy 2^zfs_trim_align_shift
+bytes, and skip ranges that become empty, so only whole aligned blocks are
+trimmed.
+Offsets are those of the leaf vdev, so a partition must be aligned too.
+This is a workaround for drives that report 512-byte sectors but mishandle
+a TRIM covering part of a larger internal page, when used with
+.Sy ashift Ns = Ns Sy 9 :
+.Sy 12
+trims only whole 4 KiB pages.
+It has no effect on vdevs whose
+.Sy ashift
+is at least this value; creating such pools with
+.Sy ashift Ns = Ns Sy 12
+is the better fix.
 .
 .It Sy zfs_trim_extent_bytes_min Ns = Ns Sy 32768 Ns B Po 32 KiB Pc Pq uint
 Minimum size of TRIM commands.

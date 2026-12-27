@@ -29,6 +29,7 @@
  * Copyright (c) 2026, TrueNAS.
  * Copyright 2026 Edgecast Cloud LLC.
  * Copyright 2026 Oxide Computer Company
+ * Copyright (c) 2026, Hewlett Packard Enterprise Development LP.
  */
 
 #include <stdio.h>
@@ -607,7 +608,7 @@ spacemap_check_sm_log_cb(spa_t *spa, space_map_entry_t *sme,
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
 
 	/* skip indirect vdevs */
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	if (vdev_id != mv->mv_vdid)
@@ -1170,9 +1171,21 @@ dump_zap_stats(objset_t *os, uint64_t object)
 
 	if (zs.zs_ptrtbl_len == 0) {
 		ASSERT(zs.zs_num_blocks == 1);
-		(void) printf("\tmicrozap: %llu bytes, %llu entries\n",
-		    (u_longlong_t)zs.zs_blocksize,
-		    (u_longlong_t)zs.zs_num_entries);
+		if (zs.zs_is_tinyzap) {
+			/* TinyZAP */
+			(void) printf("\ttinyzap: %llu bytes, %llu entries, "
+			    "stride %llu chunk=%llu num_chunks=%llu\n",
+			    (u_longlong_t)zs.zs_blocksize,
+			    (u_longlong_t)zs.zs_num_entries,
+			    (u_longlong_t)zs.zs_tinyzap_stride,
+			    (u_longlong_t)zs.zs_tinyzap_chunk,
+			    (u_longlong_t)zs.zs_tinyzap_num_chunks);
+		} else {
+			/* Plain MicroZAP */
+			(void) printf("\tmicrozap: %llu bytes, %llu entries\n",
+			    (u_longlong_t)zs.zs_blocksize,
+			    (u_longlong_t)zs.zs_num_entries);
+		}
 		return;
 	}
 
@@ -6706,13 +6719,14 @@ zdb_count_block(zdb_cb_t *zcb, const blkptr_t *bp, dmu_object_type_t type)
 		 * Find the block. This will create the entry in memory, but
 		 * we'll know if that happened by its refcount.
 		 */
-		ddt_entry_t *dde = ddt_lookup(ddt, bp, B_TRUE);
+		ddt_entry_t *dde;
+		int error = ddt_lookup(ddt, bp, B_TRUE, &dde);
 
 		/*
-		 * ddt_lookup() can return NULL when unique entries are pruned
-		 * from the DDT.
+		 * ddt_lookup() can fail when unique entries are pruned from
+		 * the DDT, or when the entry could not be read.
 		 */
-		if (dde == NULL) {
+		if (error != 0) {
 			ddt_exit(ddt);
 			goto ddt_done;
 		}
@@ -7469,7 +7483,7 @@ count_unflushed_space_cb(spa_t *spa, space_map_entry_t *sme,
 	uint64_t vdev_id = sme->sme_vdev;
 
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
@@ -7510,7 +7524,7 @@ load_unflushed_cb(spa_t *spa, space_map_entry_t *sme, uint64_t txg, void *arg)
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
 
 	/* skip indirect vdevs */
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];
@@ -9505,7 +9519,7 @@ log_spacemap_obsolete_stats_cb(spa_t *spa, space_map_entry_t *sme,
 	lsos->lsos_total_entries++;
 
 	vdev_t *vd = vdev_lookup_top(spa, vdev_id);
-	if (!vdev_is_concrete(vd))
+	if (vd == NULL || !vdev_is_concrete(vd))
 		return (0);
 
 	metaslab_t *ms = vd->vdev_ms[offset >> vd->vdev_ms_shift];

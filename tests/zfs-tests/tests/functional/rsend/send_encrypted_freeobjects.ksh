@@ -38,14 +38,10 @@
 verify_runnable "both"
 
 # Reuse one CPU's dnode allocation chunk across the snapshot.
-if is_linux || is_freebsd; then
-	log_must pin_to_single_cpu $$
-fi
+log_must pin_to_single_cpu $$
 
 function create_object_with_offset
 {
-	typeset listing
-
 	file=$1
 	offset=$2
 
@@ -53,8 +49,7 @@ function create_object_with_offset
 	tries=100
 	for ((i=0; i<$tries; i++)); do
 		log_must touch "$file"
-		listing=$(ls -di "$file") || log_fail "Cannot stat $file"
-		read -r onum _ <<< "$listing"
+		onum=$(get_objnum "$file")
 		[[ $onum == [1-9]*([0-9]) ]] ||
 		    log_fail "Invalid object number for $file"
 

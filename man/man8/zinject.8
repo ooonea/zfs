@@ -14,7 +14,7 @@
 .\"
 .\" lint-ok: WARNING: sections out of conventional order: Sh SYNOPSIS
 .\"
-.Dd December 5, 2026
+.Dd December 19, 2026
 .Dt ZINJECT 8
 .Os
 .
@@ -211,9 +211,11 @@ Act at the injection point named
 .Ar point
 in
 .Ar pool .
-An injection point is a call to
-.Fn zio_handle_func_injection
-in the module.
+An injection point is a use of
+.Fn ZINJECT_POINT
+or a variant of it in the module source, so searching the source for
+.Sy ZINJECT_POINT
+lists them all.
 .Bl -tag -width "-A pause"
 .It Fl e Ar errno
 Return
@@ -253,6 +255,11 @@ thread is told to stop, and the handler stays in place: at
 .Sy raidz_expand:reflow ,
 the pause ends when the pool is exported, and the reflow is paused at the
 same place again once the pool is imported.
+A thread paused at
+.Sy dsl_prop:hasrecvd ,
+where a receive or a property change marks a dataset as having received
+properties, or clears that mark, holds nothing, not even the pool, so the
+pool can be exported while it is paused.
 .It Fl A Sy pause Fl D Ar msecs
 Pause as above, but let each thread go on after at most
 .Ar msecs

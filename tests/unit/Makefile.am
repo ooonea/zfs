@@ -7,6 +7,7 @@ noinst_LTLIBRARIES += libunit.la
 libunit_la_SOURCES = \
 	%D%/mock_dmu.c \
 	%D%/mock_dmu.h \
+	%D%/mock_spa.c \
 	%D%/munit.c \
 	%D%/munit.h \
 	%D%/unit.c \
@@ -26,6 +27,9 @@ UNIT_TESTS = \
 	%D%/test_timer \
 	%D%/test_zfs_file \
 	%D%/test_indirect_mapping
+if BUILD_LINUX
+UNIT_TESTS += %D%/test_fmd_timer
+endif
 
 # extra test binaries. not unit/correctness tests as such, but use the same
 # framework. not run by `make unit`, but will work with `T=` etc
@@ -43,6 +47,7 @@ nodist_%C%_test_zap_SOURCES = \
 	module/zfs/zap_impl.c \
 	module/zfs/zap_micro.c \
 	module/zfs/zap_leaf.c \
+	module/zfs/zap_tiny.c \
 	module/zfs/u8_textprep.c
 
 %C%_test_zap_SOURCES = \
@@ -203,6 +208,24 @@ nodist_%C%_test_nvpair_stress_SOURCES = \
 	libspl.la \
 	$(LIBTIRPC_LIBS) \
 	libunit.la
+
+
+%C%_test_fmd_timer_CFLAGS = $(AM_CFLAGS) $(LIBUUID_CFLAGS)
+%C%_test_fmd_timer_CPPFLAGS = $(AM_CPPFLAGS) -I$(srcdir)/cmd/zed
+
+nodist_%C%_test_fmd_timer_SOURCES = \
+	cmd/zed/agents/fmd_api.c \
+	cmd/zed/agents/fmd_serd.c
+
+%C%_test_fmd_timer_SOURCES = \
+	%D%/test_fmd_timer.c
+
+%C%_test_fmd_timer_LDADD = \
+	libnvpair.la \
+	libunit.la \
+	libspl.la
+
+%C%_test_fmd_timer_LDADD += -lrt $(LIBUUID_LIBS)
 
 
 # test run and coverage targets below

@@ -6193,9 +6193,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	spa_load_note(spa, "LOADING");
 
 	error = spa_ld_mos_with_trusted_config(spa, type, &update_config_cache);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:trusted-config",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:trusted-config", NULL);
 	if (error != 0)
 		return (error);
 
@@ -6219,9 +6218,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		 * uberblock to the labels, making the rewind permanent.
 		 */
 		error = spa_ld_checkpoint_rewind(spa);
-		if (error == 0 && zio_injection_enabled)
-			zio_handle_func_injection(spa, "spa_load:checkpoint",
-			    &error);
+		if (error == 0)
+			error = ZINJECT_POINT(spa, "spa_load:checkpoint", NULL);
 		if (error != 0)
 			return (error);
 
@@ -6232,9 +6230,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 		spa_ld_prepare_for_reload(spa);
 		spa_load_note(spa, "LOADING checkpointed uberblock");
 		error = spa_ld_mos_with_trusted_config(spa, type, NULL);
-		if (error == 0 && zio_injection_enabled)
-			zio_handle_func_injection(spa, "spa_load:uberblock",
-			    &error);
+		if (error == 0)
+			error = ZINJECT_POINT(spa, "spa_load:uberblock", NULL);
 		if (error != 0)
 			return (error);
 	}
@@ -6250,9 +6247,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading checkpoint txg");
 	error = spa_ld_read_checkpoint_txg(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:checkpoint-txg",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:checkpoint-txg", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6266,9 +6262,9 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading indirect vdev metadata");
 	error = spa_ld_open_indirect_vdev_metadata(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa,
-		    "spa_load:indirect-vdev-metadata", &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa,
+		    "spa_load:indirect-vdev-metadata", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6278,9 +6274,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Checking feature flags");
 	error = spa_ld_check_features(spa, &missing_feat_write);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:missing-feat-write",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:missing-feat-write", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6290,9 +6285,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading special MOS directories");
 	error = spa_ld_load_special_directories(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:special-mos-dirs",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:special-mos-dirs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6301,9 +6295,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading properties");
 	error = spa_ld_get_props(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:properties",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:properties", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6313,9 +6306,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading AUX vdevs");
 	error = spa_ld_open_aux_vdevs(spa, type);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:load-aux-vdevs",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:load-aux-vdevs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6325,25 +6317,22 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Loading vdev metadata");
 	error = spa_ld_load_vdev_metadata(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:vdev-metadata",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:vdev-metadata", NULL);
 	if (error != 0)
 		goto fail;
 
 	spa_import_progress_set_notes(spa, "Loading dedup tables");
 	error = spa_ld_load_dedup_tables(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:dedup-tables",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:dedup-tables", NULL);
 	if (error != 0)
 		goto fail;
 
 	spa_import_progress_set_notes(spa, "Loading BRT");
 	error = spa_ld_load_brt(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:brt",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:brt", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6353,9 +6342,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Verifying Log Devices");
 	error = spa_ld_verify_logs(spa, type, ereport);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:verify-log-devs",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:verify-log-devs", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -6379,9 +6367,8 @@ spa_load_impl(spa_t *spa, spa_import_type_t type, const char **ereport)
 	 */
 	spa_import_progress_set_notes(spa, "Verifying pool data");
 	error = spa_ld_verify_pool_data(spa);
-	if (error == 0 && zio_injection_enabled)
-		zio_handle_func_injection(spa, "spa_load:verify-pool",
-		    &error);
+	if (error == 0)
+		error = ZINJECT_POINT(spa, "spa_load:verify-pool", NULL);
 	if (error != 0)
 		goto fail;
 
@@ -8960,8 +8947,15 @@ spa_vdev_attach(spa_t *spa, uint64_t guid, nvlist_t *nvroot, int replacing,
 	} else if (anyraid) {
 		vdev_anyraid_expand(tvd, newvd);
 		vdev_dirty(tvd, VDD_DTL, newvd, txg);
+		/*
+		 * Let this reopen adopt the new child's capacity even when
+		 * autoexpand is disabled, then clear the flag.  Leaving it
+		 * set would let every later open adopt size changes and would
+		 * keep spa_async_remove() from acting on this vdev.
+		 */
 		tvd->vdev_expanding = B_TRUE;
 		vdev_reopen(tvd);
+		tvd->vdev_expanding = B_FALSE;
 		spa->spa_ccw_fail_time = 0;
 		spa_async_request(spa, SPA_ASYNC_CONFIG_UPDATE);
 	} else {
@@ -9593,6 +9587,16 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 		return (spa_vdev_exit(spa, NULL, txg, error));
 	}
 
+	/*
+	 * The new pool would inherit the removal from the MOS, but not the
+	 * state of the vdev being removed: its top-level vdev there is a
+	 * leaf split off the mirror.
+	 */
+	if (spa->spa_vdev_removal != NULL) {
+		return (spa_vdev_exit(spa, NULL, txg,
+		    ZFS_ERR_DEVRM_IN_PROGRESS));
+	}
+
 	/* clear the log and flush everything up to now */
 	activate_slog = spa_passivate_log(spa);
 	(void) spa_vdev_config_exit(spa, NULL, txg, 0, FTAG);
@@ -9661,10 +9665,26 @@ spa_vdev_split_mirror(spa_t *spa, const char *newname, nvlist_t *config,
 			}
 		}
 
-		/* deal with indirect vdevs */
-		if (spa->spa_root_vdev->vdev_child[c]->vdev_ops ==
-		    &vdev_indirect_ops)
+		/*
+		 * The new pool takes an indirect vdev's entry as it is, so
+		 * it must be that vdev's own config, not that of the mirror
+		 * it was before its removal completed.
+		 */
+		vdev_t *tvd = spa->spa_root_vdev->vdev_child[c];
+		if (tvd->vdev_ops == &vdev_indirect_ops) {
+			const char *type;
+			uint64_t guid;
+
+			if (nvlist_lookup_string(child[c], ZPOOL_CONFIG_TYPE,
+			    &type) != 0 ||
+			    strcmp(type, VDEV_TYPE_INDIRECT) != 0 ||
+			    nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_GUID,
+			    &guid) != 0 || guid != tvd->vdev_guid) {
+				error = SET_ERROR(EINVAL);
+				break;
+			}
 			continue;
+		}
 
 		/* which disk is going to be split? */
 		if (nvlist_lookup_uint64(child[c], ZPOOL_CONFIG_GUID,
