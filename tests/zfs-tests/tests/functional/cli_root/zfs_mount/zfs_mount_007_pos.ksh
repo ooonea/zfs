@@ -121,29 +121,29 @@ cleanup
 set -A override_props atime exec
 is_freebsd && override_props+=("setuid")
 is_linux && override_props+=("setuid" "devices")
-for property in ${override_props[@]}; do
+for property in "${override_props[@]}"; do
 	option=$property
 	[[ $property == setuid ]] && option=suid
 	[[ $property == devices ]] && option=dev
-	log_must zfs create -o $property=off $tempfs
-	log_must zfs unmount $tempfs
-	log_must zfs mount -o $option $tempfs
-	log_must test "$(get_prop $property $tempfs)" = on
-	log_must zfs unmount $tempfs
-	log_must zfs mount $tempfs
-	log_must test "$(get_prop $property $tempfs)" = off
-	log_must zfs destroy $tempfs
+	log_must zfs create -o "$property=off" "$tempfs"
+	log_must zfs unmount "$tempfs"
+	log_must zfs mount -o "$option" "$tempfs"
+	log_must test "$(get_prop "$property" "$tempfs")" = on
+	log_must zfs unmount "$tempfs"
+	log_must zfs mount "$tempfs"
+	log_must test "$(get_prop "$property" "$tempfs")" = off
+	log_must zfs destroy "$tempfs"
 done
 
-log_must zfs create -o atime=on $tempfs
-log_must zfs create $tempfs/child
-log_must zfs set atime=off $tempfs
-log_must test "$(get_prop atime $tempfs/child)" = off
-log_must test "$(zfs get -H -o source atime $tempfs/child)" = \
+log_must zfs create -o atime=on "$tempfs"
+log_must zfs create "$tempfs/child"
+log_must zfs set atime=off "$tempfs"
+log_must test "$(get_prop atime "$tempfs/child")" = off
+log_must test "$(zfs get -H -o source atime "$tempfs/child")" = \
     "inherited from $tempfs"
-log_must zfs set atime=on $tempfs
-log_must test "$(get_prop atime $tempfs/child)" = on
-log_must zfs destroy -r $tempfs
+log_must zfs set atime=on "$tempfs"
+log_must test "$(get_prop atime "$tempfs/child")" = on
+log_must zfs destroy -r "$tempfs"
 
 for property in ${properties[@]}; do
 	orig_val=$(get_prop $property $fs)

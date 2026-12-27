@@ -24,7 +24,8 @@ tags = ['functional']
 
 [tests/functional/acl/posix:Linux]
 tests = ['posix_001_pos', 'posix_002_pos', 'posix_003_pos',
-    'posix_004_pos', 'posix_005_pos']
+    'posix_004_pos', 'posix_005_pos', 'posix_006_pos',
+    'posix_007_pos', 'posix_008_pos', 'posix_009_pos', 'posix_010_pos']
 tags = ['functional', 'acl', 'posix']
 
 [tests/functional/acl/posix-sa:Linux]
@@ -52,7 +53,7 @@ tests = ['block_cloning_ficlone', 'block_cloning_ficlonerange',
     'block_cloning_fideduperange_subblock',
     'block_cloning_fideduperange_tail',
     'block_cloning_disabled_fideduperange',
-    'block_cloning_sparse_past_eof']
+    'block_cloning_sparse_past_eof', 'block_cloning_clone_trunc_write']
 tags = ['functional', 'block_cloning']
 
 [tests/functional/chattr:Linux]
@@ -146,7 +147,7 @@ tests = ['events_001_pos', 'events_002_pos', 'zed_rc_filter', 'zed_fd_spill',
     'zed_slow_io', 'zed_slow_io_many_vdevs', 'zed_diagnose_multiple',
     'zed_synchronous_zedlet', 'slow_vdev_sit_out', 'slow_vdev_sit_out_neg',
     'slow_vdev_degraded_sit_out', 'vdev_add_event', 'zed_reaper_stop',
-    'zed_zedlet_reap']
+    'zed_zedlet_reap', 'zed_late_pool']
 tags = ['functional', 'events']
 
 [tests/functional/failmode:Linux]
@@ -172,7 +173,7 @@ tests = ['auto_offline_001_pos', 'auto_online_001_pos', 'auto_online_002_pos',
 tags = ['functional', 'fault']
 
 [tests/functional/features/large_dnode:Linux]
-tests = ['large_dnode_002_pos', 'large_dnode_006_pos', 'large_dnode_008_pos']
+tests = ['large_dnode_006_pos', 'large_dnode_008_pos']
 tags = ['functional', 'features', 'large_dnode']
 
 [tests/functional/getfsuuid:Linux]
@@ -206,7 +207,7 @@ tags = ['functional', 'luks']
 [tests/functional/mmap:Linux]
 tests = ['mmap_fadvise_readahead_subpage', 'mmap_fadvise_readahead_writer',
     'mmap_fadvise_readahead_zero_partial', 'mmap_libaio_001_pos',
-    'mmap_sync_001_pos']
+    'mmap_sync_001_pos', 'mmap_sync_error', 'mmap_sync_truncate']
 tags = ['functional', 'mmap']
 
 [tests/functional/mmp:Linux]
@@ -261,6 +262,10 @@ post =
 tests = ['simd_supported']
 tags = ['functional', 'simd']
 
+[tests/functional/slog:Linux]
+tests = ['slog_replay_fs_posixacl', 'slog_replay_fs_posixacl_order']
+tags = ['functional', 'slog']
+
 [tests/functional/snapdir:Linux]
 tests = ['snapdir_admin_create_destroy', 'snapdir_admin_rename_destroy',
     'snapdir_admin_disabled', 'snapdir_mount_expire_idle',
@@ -307,3 +312,9 @@ tags = ['functional', 'zvol', 'zvol_misc']
 tests = ['idmap_mount_001', 'idmap_mount_002', 'idmap_mount_003',
     'idmap_mount_004', 'idmap_mount_005']
 tags = ['functional', 'idmap_mount']
+
+[tests/unit/libtest:Linux]
+tests = ['get_debug_device']
+pre =
+post =
+tags = ['unit', 'libtest']

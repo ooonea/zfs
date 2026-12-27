@@ -83,7 +83,8 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/mkbusy %D%/mkfile %D%/mkfiles %D%/mktree
 scripts_zfs_tests_bin_PROGRAMS += \
 	%D%/mmap_exec %D%/mmap_ftruncate %D%/mmap_seek \
 	%D%/mmap_sync %D%/mmapwrite %D%/readmmap %D%/mmap_write_sync \
-	%D%/mmap_read_truncate %D%/mmap_eof_extend %D%/mmap_stale_check
+	%D%/mmap_read_truncate %D%/mmap_eof_extend %D%/mmap_stale_check \
+	%D%/mmap_sync_errno
 
 if WANT_MMAP_LIBAIO
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_libaio
@@ -106,6 +107,9 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_to_lua
 
 %C%_nvlist_to_lua_SOURCES = %D%/nvlist_to_lua.c
 %C%_nvlist_to_lua_SOURCES_DIST = %D%/nvlist_to_lua.c
+
+scripts_zfs_tests_bin_PROGRAMS += %D%/nvlist_unterminated
+%C%_nvlist_unterminated_LDADD = libnvpair.la
 
 scripts_zfs_tests_bin_PROGRAMS += %D%/rm_lnkcnt_zero_file
 
@@ -152,6 +156,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/makedir
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_subpage
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_writer
 scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_fadvise_readahead_zero_partial
+scripts_zfs_tests_bin_PROGRAMS += %D%/mmap_sync_truncate
 scripts_zfs_tests_bin_PROGRAMS += %D%/mount_null_source
 scripts_zfs_tests_bin_PROGRAMS += %D%/open_by_fid
 scripts_zfs_tests_bin_PROGRAMS += %D%/quotactl_fd
@@ -162,6 +167,7 @@ scripts_zfs_tests_bin_PROGRAMS += %D%/zed_fd_spill-zedlet
 scripts_zfs_tests_bin_PROGRAMS += %D%/idmap_util
 scripts_zfs_tests_bin_PROGRAMS += %D%/setlease
 scripts_zfs_tests_bin_PROGRAMS += %D%/dio_append_fallocate
+scripts_zfs_tests_bin_PROGRAMS += %D%/xattrutil
 
 %C%_idmap_util_LDADD = libspl.la
 

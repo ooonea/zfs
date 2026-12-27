@@ -771,6 +771,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	zilog_t *zilog = zfsvfs->z_log;
 	boolean_t commit = (ioflag & (O_SYNC | O_DSYNC)) ||
 	    (zfsvfs->z_os->os_sync == ZFS_SYNC_ALWAYS);
+	boolean_t late = B_FALSE;
 
 	const uint64_t uid = KUID_TO_SUID(ZTOUID(zp));
 	const uint64_t gid = KGID_TO_SGID(ZTOGID(zp));
@@ -783,7 +784,7 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 	 * grow the dbuf, we avoid doing Direct I/O here as that would cause
 	 * data written to disk to be overwritten by data in the ARC during
 	 * the sync phase. Besides writing data twice to disk, we also
-	 * want to avoid consistency concerns between data in the the ARC and
+	 * want to avoid consistency concerns between data in the ARC and
 	 * on disk while growing the file's blocksize.
 	 *
 	 * We will only temporarily remove Direct I/O and put it back after
@@ -1057,9 +1058,11 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		 * zfs_clear_setid_bits_if_necessary must precede any of
 		 * the TX_WRITE records logged here.
 		 */
-		zfs_log_write(zilog, tx, TX_WRITE, zp, woff, tx_bytes, commit,
-		    uio->uio_extflg & UIO_DIRECT ? B_TRUE : B_FALSE, NULL,
-		    NULL);
+		if (zfs_log_write(zilog, tx, TX_WRITE, zp, woff, tx_bytes,
+		    commit, uio->uio_extflg & UIO_DIRECT ? B_TRUE : B_FALSE,
+		    uio->uio_extflg & UIO_LOG_COPIED ? B_TRUE : B_FALSE,
+		    NULL, NULL))
+			late = B_TRUE;
 
 		dmu_tx_commit(tx);
 
@@ -1106,7 +1109,14 @@ zfs_write(znode_t *zp, zfs_uio_t *uio, int ioflag, cred_t *cr)
 		return (error);
 	}
 
-	if (commit) {
+	/*
+	 * Also commit if a record that the caller needed to hold its data
+	 * does not (see UIO_LOG_COPIED).  The caller keeps other writers of
+	 * the file out until we return, so the record can only take the data
+	 * that was just written.  A caller whose data faulted got EFAULT
+	 * above, and the value it was setting is incomplete anyway.
+	 */
+	if (commit || late) {
 		error = zil_commit(zilog, zp->z_id);
 		if (error != 0) {
 			zfs_exit(zfsvfs, FTAG);
@@ -1467,10 +1477,13 @@ zfs_get_data(void *arg, uint64_t gen, lr_write_t *lr, char *buf,
 		if (offset >= zp->z_size) {
 			error = SET_ERROR(ENOENT);
 		} else {
+			/*
+			 * The read can fail (EIO, ECKSUM, ...);
+			 * zil_lwb_commit() then waits for the txg.
+			 */
 			error = dmu_read(os, object, offset, size, buf,
 			    DMU_READ_NO_PREFETCH | DMU_KEEP_CACHING);
 		}
-		ASSERT(error == 0 || error == ENOENT);
 	} else { /* indirect write */
 		ASSERT3P(zio, !=, NULL);
 		/*
@@ -1859,6 +1872,10 @@ zfs_clone_range_locked(znode_t *inzp, uint64_t inoff, znode_t *outzp,
 		 * extends the file past it. A dirty source is probed
 		 * again at the next chunk, and any other lookup error
 		 * stops the probing.
+		 *
+		 * Running the last block also catches a write into it
+		 * from outside the locked range that dnode_is_dirty()
+		 * has not counted yet, as dmu_read_l0_bps() finds it.
 		 */
 		if (!dedup && inoff >= probed && len > inblksz &&
 		    outoff >= outzp->z_size &&

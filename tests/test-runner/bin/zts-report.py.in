@@ -141,12 +141,6 @@ noreuse_reason = 'POSIX_FADV_NOREUSE needs Linux 6.3+'
 dontcache_reason = 'Kernel RWF_DONTCACHE support required'
 
 #
-# splice(2) does not lock the file offset, so a dry run of zfs send can
-# overwrite its own output when stdout is a file.
-#
-splice_fpos_reason = 'Kernel splice(2) does not lock the file position'
-
-#
 # Some tests skip themselves when kmemleak and CPU mitigations are enabled,
 # because they would run for too long.
 #
@@ -212,7 +206,6 @@ maybe = {
     'crtime/crtime_001_pos': ['SKIP', statx_reason],
     'cli_root/zfs_load-key/zfs_load-key_initramfs':
         ['SKIP', 'initramfs-tools might be not available'],
-    'cli_root/zfs_share/zfs_share_concurrent_shares': ['FAIL', known_reason],
     'cli_root/zfs_unshare/zfs_unshare_006_pos': ['SKIP', na_reason],
     'cli_root/zpool_import/import_devices_missing': ['FAIL', 16669],
     'cli_root/zpool_trim/setup': ['SKIP', trim_reason],
@@ -224,7 +217,6 @@ maybe = {
     'pam/setup': ['SKIP', "pamtester might be not available"],
     'projectquota/setup': ['SKIP', exec_reason],
     'renameat2/setup': ['SKIP', renameat2_reason],
-    'rsend/send-c_stream_size_estimate': ['FAIL', splice_fpos_reason],
     'trim/setup': ['SKIP', trim_reason],
     'uncached/uncached_dontcache': ['SKIP', dontcache_reason],
     'uncached/uncached_noreuse': ['SKIP', noreuse_reason],
@@ -237,9 +229,7 @@ maybe = {
 
 if sys.platform.startswith('freebsd'):
     maybe.update({
-        'delegate/zfs_allow_003_pos': ['FAIL', known_reason],
         'pool_checkpoint/checkpoint_big_rewind': ['FAIL', 12622],
-        'pool_checkpoint/checkpoint_indirect': ['FAIL', 12623],
         'resilver/resilver_restart_001': ['FAIL', known_reason],
         'bclone/bclone_crossfs_corner_cases': ['SKIP', cfr_cross_reason],
         'bclone/bclone_crossfs_corner_cases_limited':

@@ -55,14 +55,6 @@ uint64_t metaslab_force_ganging = SPA_MAXBLOCKSIZE + 1;
 uint_t metaslab_force_ganging_pct = 3;
 
 /*
- * For testing, delay the weight verification of active metaslabs by this
- * many milliseconds (see metaslab_verify_weight_and_frag()).  This widens
- * the window during which concurrent allocators may observe the metaslab
- * while it is being verified.
- */
-static uint_t metaslab_verify_weight_delay_ms = 0;
-
-/*
  * In pools where the log space map feature is not enabled we touch
  * multiple metaslabs (and their respective space maps) with each
  * transaction group. Thus, we benefit from having a small space map
@@ -2404,11 +2396,16 @@ metaslab_verify_weight_and_frag(metaslab_t *msp)
 	uint64_t frag = msp->ms_fragmentation;
 	uint64_t max_segsize = msp->ms_max_size;
 
-	if (was_active != 0 && metaslab_verify_weight_delay_ms != 0) {
-		zfs_dbgmsg("delaying %u ms: spa %s vdev %llu ms %llu",
-		    metaslab_verify_weight_delay_ms, spa_name(vd->vdev_spa),
-		    (u_longlong_t)vd->vdev_id, (u_longlong_t)msp->ms_id);
-		delay(MSEC_TO_TICK(metaslab_verify_weight_delay_ms));
+	/*
+	 * Injection point for tests: "zinject -n metaslab:verify_weight -D"
+	 * delays the verification of an active metaslab, which widens the
+	 * window in which allocators may look at it meanwhile.  ms_lock is
+	 * held, so don't pause here.
+	 */
+	if (was_active != 0) {
+		(void) ZINJECT_POINT(vd->vdev_spa, "metaslab:verify_weight",
+		    "vdev %llu ms %llu", (u_longlong_t)vd->vdev_id,
+		    (u_longlong_t)msp->ms_id);
 	}
 
 	/*
@@ -2845,8 +2842,7 @@ metaslab_unload(metaslab_t *msp)
 		    (u_longlong_t)msp->ms_id,
 		    (u_longlong_t)msp->ms_weight,
 		    (u_longlong_t)msp->ms_selected_txg,
-		    (u_longlong_t)(NSEC2SEC(msp->ms_unload_time) -
-		    msp->ms_selected_time),
+		    (u_longlong_t)(gethrestime_sec() - msp->ms_selected_time),
 		    (u_longlong_t)msp->ms_alloc_txg,
 		    (u_longlong_t)(msp->ms_unload_time -
 		    msp->ms_load_time) / 1000 / 1000,
@@ -3736,16 +3732,14 @@ metaslab_activate(metaslab_t *msp, int allocator, uint64_t activation_weight)
 	}
 
 	/*
-	 * If the metaslab has literally 0 space, it will have weight 0. In
+	 * Weight 0 means there's at most a tiny amount of free space. In
 	 * that case, don't bother activating it. This can happen if the
 	 * metaslab had space during find_valid_metaslab, but another thread
 	 * loaded it and used all that space while we were waiting to grab the
-	 * lock.
+	 * lock. It may have unalloc'd some space too.
 	 */
-	if (msp->ms_weight == 0) {
-		ASSERT0(zfs_range_tree_space(msp->ms_allocatable));
+	if (msp->ms_weight == 0)
 		return (SET_ERROR(ENOSPC));
-	}
 
 	if ((error = metaslab_activate_allocator(msp->ms_group, msp,
 	    allocator, activation_weight)) != 0) {
@@ -6627,9 +6621,6 @@ ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging, U64, ZMOD_RW,
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, force_ganging_pct, UINT, ZMOD_RW,
 	"Percentage of large blocks that will be forced to be gang blocks");
-
-ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, verify_weight_delay_ms, UINT,
-	ZMOD_RW, "Delay weight verification of active metaslabs (testing)");
 
 ZFS_MODULE_PARAM(zfs_metaslab, metaslab_, df_max_search, UINT, ZMOD_RW,
 	"Max distance (bytes) to search forward before using size tree");

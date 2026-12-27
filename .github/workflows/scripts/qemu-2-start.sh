@@ -114,8 +114,8 @@ case "$OS" in
     URLxz="$FREEBSD_REL/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI.raw.xz"
     KSRC="$FREEBSD_REL/../amd64/$FreeBSD/src.txz"
     ;;
-  freebsd15-1r)
-    FreeBSD="15.1-RELEASE"
+  freebsd15-2r)
+    FreeBSD="15.2-RELEASE"
     OSNAME="FreeBSD $FreeBSD"
     OSv="freebsd14.0"
     URLxz="$FREEBSD_REL/$FreeBSD/amd64/Latest/FreeBSD-$FreeBSD-amd64-BASIC-CI-ufs.raw.xz"
@@ -204,20 +204,27 @@ while true; do test -b $DISK && break; sleep 1; done
 
 # We first try to download with 'axel', which is faster than curl, but fallback
 # to curl if that doesn't work.  It is hoped that the curl fallback will get
-# around the occasional "ERROR 502: Bad Gateway" errors.
+# around the occasional "ERROR 502: Bad Gateway" errors.  axel can stall
+# without exiting, so bound it with timeout, and let curl give up on a
+# stalled transfer.  Remove a partial file so it isn't taken as a download.
+# Keep the axel bound well inside the "Start build machine" step limit in
+# zfs-qemu.yml: FreeBSD fetches both the image and src.txz with it, and
+# curl must still have time to run after them.
+AXEL="timeout -k 1m 8m axel"
+CURL="curl --fail -LSs --speed-limit 10240 --speed-time 60"
 IMG="/mnt/tests/cloud-image"
-for cmd in 'axel -q -o' 'curl --fail -LSs -o' ; do
+for cmd in "$AXEL -q -o" "$CURL -o" ; do
   if [ ! -z "$URLxz" ]; then
     echo "Loading $URLxz with $cmd..."
-    time eval "$cmd $IMG $URLxz" || true
+    time eval "$cmd $IMG $URLxz" || rm -f $IMG
 
     if [ ! -s ~/src.txz ] ; then
       echo "Loading $KSRC with $cmd..."
-      time eval "$cmd ~/src.txz $KSRC" || true
+      time eval "$cmd ~/src.txz $KSRC" || rm -f ~/src.txz
     fi
   else
     echo "Loading $URL with $cmd..."
-    time eval "$cmd $IMG $URL" || true
+    time eval "$cmd $IMG $URL" || rm -f $IMG
   fi
 
   if [ -s "$IMG" ] ; then
@@ -258,14 +265,35 @@ if [ ! -z "$URLxz" ] && [ ! -s "$IMG" ] ; then
     curl --fail -LSs -o "$IMG" "$URLxz"
   elif [ "$OS" = freebsd16-0c ]; then
     # FreeBSD CI publishes a test VM even when there are no release snapshots.
-    ci_url=https://artifact.ci.freebsd.org/snapshot/main
-    ci_revision=$(curl --fail -LSs "$ci_url/latest_testvm/amd64/amd64/revision.txt")
-    [[ "$ci_revision" =~ ^[0-9a-f]{40}$ ]]
+    # Its server can take over an hour for the image, so zfs-qemu.yml
+    # restores the image freebsd-ci-image.yml last cached.  Try for a newer
+    # one, but if that fails, any cached image is better than none.
+    CI_IMAGE=.github/workflows/scripts/freebsd-ci-image.sh
+    dir=~/freebsd-ci-image
+    cached=$(cat $dir/revision.txt 2>/dev/null || true)
+    latest=$($CI_IMAGE revision || true)
+    echo "FreeBSD CI test image: latest ${latest:-unknown}, cached ${cached:-none}"
+    if [ -n "$latest" ] && [ "$latest" != "$cached" ]; then
+      # With a cached image, spend at most 20 minutes on a newer one.
+      # Without one, only the step timeout limits it ("timeout 0").
+      if timeout -k 1m "$([ -n "$cached" ] && echo 20m || echo 0)" \
+          $CI_IMAGE fetch "$latest" /mnt/tests/freebsd-ci; then
+        dir=/mnt/tests/freebsd-ci
+      elif [ -n "$cached" ]; then
+        echo "::warning::Could not download FreeBSD CI test image" \
+          "$latest, using cached image $cached"
+      fi
+    elif [ -z "$latest" ] && [ -n "$cached" ]; then
+      echo "::warning::Could not look up the latest FreeBSD CI test image," \
+        "using cached image $cached"
+    fi
+    if [ ! -s $dir/revision.txt ]; then
+      echo "No FreeBSD CI test image for $OS" >&2
+      exit 1
+    fi
+    ci_revision=$(cat $dir/revision.txt)
     echo "Using FreeBSD CI test image at $ci_revision"
-    image_url="$ci_url/$ci_revision/amd64/amd64/disk-test.img.zst"
-    axel -p -n 8 -o "$IMG.zst" "$image_url" ||
-      curl --fail -LSs --retry 3 -o "$IMG.zst" "$image_url"
-    mv "$IMG.zst" "$IMG"
+    IMG=$dir/disk-test.img.zst
   else
     echo "No FreeBSD snapshot image found for $OS" >&2
     exit 1

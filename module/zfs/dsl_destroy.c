@@ -38,6 +38,9 @@
 #include <sys/dsl_deadlist.h>
 #include <sys/zthr.h>
 #include <sys/spa_impl.h>
+#if defined(__linux__) && defined(_KERNEL)
+#include <sys/zone.h>
+#endif
 
 extern int zfs_snapshot_history_enabled;
 
@@ -559,8 +562,8 @@ dsl_destroy_snapshot_sync_impl(dsl_dataset_t *ds, boolean_t defer, dmu_tx_t *tx)
 	if (dsl_dataset_phys(ds)->ds_next_clones_obj != 0) {
 		uint64_t count __maybe_unused;
 		ASSERT0(zap_count(mos,
-		    dsl_dataset_phys(ds)->ds_next_clones_obj, &count) &&
-		    count == 0);
+		    dsl_dataset_phys(ds)->ds_next_clones_obj, &count));
+		ASSERT0(count);
 		VERIFY0(dmu_object_free(mos,
 		    dsl_dataset_phys(ds)->ds_next_clones_obj, tx));
 	}
@@ -1036,13 +1039,17 @@ dsl_async_clone_destroy(dsl_dataset_t *ds, dmu_tx_t *tx)
 		VERIFY0(zap_add(mos, DMU_POOL_DIRECTORY_OBJECT,
 		    DMU_POOL_DELETED_CLONES, sizeof (uint64_t), 1,
 		    &(zap_obj), tx));
-		spa->spa_livelists_to_delete = zap_obj;
 	} else if (error != 0) {
 		zfs_panic_recover("zfs: error %d was returned while looking "
 		    "up DMU_POOL_DELETED_CLONES in the zap", error);
 		return;
 	}
 	VERIFY0(zap_add_int(mos, zap_obj, to_delete, tx));
+	/*
+	 * Set this only once the zap holds an entry: the livelist zthr may
+	 * read the zap in open context as soon as this is set.
+	 */
+	spa->spa_livelists_to_delete = zap_obj;
 
 	/* Clone is no longer using space, now tracked by dp_free_dir */
 	dsl_deadlist_space(&dd->dd_livelist, &used, &comp, &uncomp);
@@ -1115,6 +1122,11 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 	objset_t *mos = dp->dp_meta_objset;
 	uint64_t obj, ddobj, prevobj = 0;
 	boolean_t rmorigin;
+#if defined(__linux__) && defined(_KERNEL)
+	char dsname[ZFS_MAX_DATASET_NAME_LEN];
+
+	dsl_dataset_name(ds, dsname);
+#endif
 
 	ASSERT3U(dsl_dataset_phys(ds)->ds_num_children, <=, 1);
 	ASSERT(ds->ds_prev == NULL ||
@@ -1276,6 +1288,9 @@ dsl_destroy_head_sync_impl(dsl_dataset_t *ds, dmu_tx_t *tx)
 	/* Delete errlog. */
 	if (spa_feature_is_enabled(dp->dp_spa, SPA_FEATURE_HEAD_ERRLOG))
 		spa_delete_dataset_errlog(dp->dp_spa, ds->ds_object, tx);
+#if defined(__linux__) && defined(_KERNEL)
+	zone_dataset_remove_uid(dsname);
+#endif
 }
 
 void

@@ -27,6 +27,17 @@ include $(srcdir)/%D%/etc/Makefile.am
 include $(srcdir)/%D%/lib/Makefile.am
 include $(srcdir)/%D%/man/Makefile.am
 include $(srcdir)/%D%/tests/Makefile.am
+
+# Libtool finalizes installed programs against the installed libraries.
+install-binPROGRAMS install-sbinPROGRAMS install-zfsexecPROGRAMS \
+install-mounthelperPROGRAMS install-pammoduleLTLIBRARIES \
+install-scripts_zfs_tests_binPROGRAMS \
+install-scripts_zfs_tests_functional_cp_filesPROGRAMS \
+install-scripts_zfs_tests_functional_hkdfPROGRAMS \
+install-scripts_zfs_tests_functional_libzfsPROGRAMS \
+install-scripts_zfs_tests_functional_tmpfilePROGRAMS \
+install-scripts_zfs_tests_functional_vdev_diskPROGRAMS: | install-libLTLIBRARIES
+
 if BUILD_LINUX
 include $(srcdir)/%D%/udev/Makefile.am
 endif
@@ -153,6 +164,37 @@ testscheck:
 		\( -name '*.shlib' $(filter_executable) \) -o \
 		\( -name '*.cfg' $(filter_executable) \) | \
 		tee /dev/stderr | wc -l) -eq 0 ]
+
+#
+# The ZTS scripts aren't held to all of ShellCheck, only to a few errors that
+# have caused real failures in the tests or their helpers:
+#   SC2070  [ -n $var ] is always true for an empty $var
+#   SC2071  < and > inside [[ ]] compare strings, not numbers
+#   SC2078  [[ word ]] is a constant test, e.g. [[ is_32bit ]]
+#   SC2151, SC2152  return takes a single number from 0 to 255
+#
+# --include needs ShellCheck 0.7.0 or newer, so older versions (0.6.0 in
+# RHEL 8) skip the check.
+#
+ZTSCHECK_CODES = SC2070,SC2071,SC2078,SC2151,SC2152
+CHECKS += ztscheck
+ztscheck:
+if HAVE_SHELLCHECK
+	$(AM_V_at)if shellcheck --version | awk '$$1 == "version:" { \
+		split($$2, v, "."); ok = v[1] > 0 || v[2] >= 7 } \
+		END { exit !ok }'; then \
+		find $(top_srcdir)/tests/zfs-tests -type f \
+		\( -name '*.ksh' -o -name '*.kshlib' -o -name '*.shlib' \
+		-o -name '*.cfg' \) -print0 | xargs -0 -n 64 -P 8 \
+		shellcheck --shell=ksh --format=gcc \
+		--include=$(ZTSCHECK_CODES); \
+	else \
+		echo "skipping ztscheck because it needs shellcheck 0.7.0" \
+		"or newer"; \
+	fi
+else
+	@echo "skipping ztscheck because shellcheck is not installed"
+endif
 
 CHECKS += vcscheck
 vcscheck:

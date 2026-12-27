@@ -756,9 +756,9 @@ send_worker(void *arg)
  * Returns the error from func(), if nonzero,
  * otherwise the error from the thread.
  *
- * No-op if orig_fd is -1, already a pipe (but the buffer size is bumped),
- * and on not-Linux; as such, it is safe to wrap/call wrapped functions
- * in a wrapped context.
+ * No-op if orig_fd is -1, a regular file, already a pipe (but the buffer
+ * size is bumped), and on not-Linux; as such, it is safe to wrap/call wrapped
+ * functions in a wrapped context.
  */
 int
 lzc_send_wrapper(int (*func)(int, void *), int orig_fd, void *data)
@@ -774,6 +774,8 @@ lzc_send_wrapper(int (*func)(int, void *), int orig_fd, void *data)
 	}
 	if ((fcntl(orig_fd, F_GETFL) & O_ACCMODE) == O_RDONLY)
 		return (errno = EBADF);
+	if (S_ISREG(sb.st_mode))
+		return (func(orig_fd, data));
 
 	int rw[2];
 	if (pipe2(rw, O_CLOEXEC) == -1)
@@ -960,10 +962,13 @@ lzc_send_resume_redacted(const char *snapname, const char *from, int fd,
  * an equivalent snapshot. This process is also used if redact_snaps is
  * non-null.
  *
- * Pre-wrapped.
+ * "fd", if not -1, is only used to find this estimate with
+ * lzc_send_progress(); nothing is written to it.  So unlike the lzc_send*()
+ * functions, this does not go through lzc_send_wrapper(), which would hand
+ * the kernel a different fd than the one lzc_send_progress() is given.
  */
-static int
-lzc_send_space_resume_redacted_cb_impl(const char *snapname, const char *from,
+int
+lzc_send_space_resume_redacted(const char *snapname, const char *from,
     enum lzc_send_flags flags, uint64_t resumeobj, uint64_t resumeoff,
     uint64_t resume_bytes, const char *redactbook, int fd, uint64_t *spacep)
 {
@@ -998,45 +1003,6 @@ lzc_send_space_resume_redacted_cb_impl(const char *snapname, const char *from,
 		*spacep = fnvlist_lookup_uint64(result, "space");
 	nvlist_free(result);
 	return (err);
-}
-
-struct lzc_send_space_resume_redacted {
-	const char *snapname;
-	const char *from;
-	enum lzc_send_flags flags;
-	uint64_t resumeobj;
-	uint64_t resumeoff;
-	uint64_t resume_bytes;
-	const char *redactbook;
-	uint64_t *spacep;
-};
-
-static int
-lzc_send_space_resume_redacted_cb(int fd, void *arg)
-{
-	struct lzc_send_space_resume_redacted *zssrr = arg;
-	return (lzc_send_space_resume_redacted_cb_impl(zssrr->snapname,
-	    zssrr->from, zssrr->flags, zssrr->resumeobj, zssrr->resumeoff,
-	    zssrr->resume_bytes, zssrr->redactbook, fd, zssrr->spacep));
-}
-
-int
-lzc_send_space_resume_redacted(const char *snapname, const char *from,
-    enum lzc_send_flags flags, uint64_t resumeobj, uint64_t resumeoff,
-    uint64_t resume_bytes, const char *redactbook, int fd, uint64_t *spacep)
-{
-	struct lzc_send_space_resume_redacted zssrr = {
-		.snapname = snapname,
-		.from = from,
-		.flags = flags,
-		.resumeobj = resumeobj,
-		.resumeoff = resumeoff,
-		.resume_bytes = resume_bytes,
-		.redactbook = redactbook,
-		.spacep = spacep,
-	};
-	return (lzc_send_wrapper(lzc_send_space_resume_redacted_cb,
-	    fd, &zssrr));
 }
 
 int
@@ -2091,6 +2057,32 @@ lzc_ddt_prune(const char *pool, zpool_ddt_prune_unit_t unit, uint64_t amount)
 	fnvlist_add_uint64(args, DDT_PRUNE_AMOUNT, amount);
 
 	error = lzc_ioctl(ZFS_IOC_DDT_PRUNE, pool, args, &result);
+
+	fnvlist_free(args);
+	fnvlist_free(result);
+
+	return (error);
+}
+
+/*
+ * Wait for injection events.
+ */
+int
+lzc_wait_inject(uint64_t *state, hrtime_t timeout)
+{
+	int error;
+
+	nvlist_t *result = NULL;
+	nvlist_t *args = fnvlist_alloc();
+
+	if (timeout != 0)
+		fnvlist_add_uint64(args, WAIT_INJECT_STATE, *state);
+	if (timeout > 0)
+		VERIFY0(nvlist_add_hrtime(args, WAIT_INJECT_TIMEOUT, timeout));
+
+	error = lzc_ioctl(ZFS_IOC_WAIT_INJECT, NULL, args, &result);
+	if (error == 0)
+		*state = fnvlist_lookup_uint64(result, WAIT_INJECT_STATE);
 
 	fnvlist_free(args);
 	fnvlist_free(result);

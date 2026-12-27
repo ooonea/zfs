@@ -63,11 +63,11 @@ jobs:
             os_selection='["almalinux8", "almalinux9", "almalinux10", "centos-stream9", "centos-stream10", "debian11", "debian12", "debian13", "fedora44", "fedora45", "ubuntu22", "ubuntu24", "ubuntu26"]'
             ;;
           freebsd)
-            os_selection='["freebsd14-4r", "freebsd14-5s", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c"]'
+            os_selection='["freebsd14-4r", "freebsd14-5s", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c"]'
             ;;
           *)
             # default list
-            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-24", "debian12", "debian13", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-1r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
+            os_selection='["almalinux8", "almalinux9", "almalinux10", "alpine3-24", "debian12", "debian13", "fedora44", "fedora45", "freebsd14-4r", "freebsd15-2r", "freebsd15-2s", "freebsd16-0c", "ubuntu22", "ubuntu24", "ubuntu26"]'
             ;;
           esac
 
@@ -96,6 +96,20 @@ jobs:
               os_json=$(echo "${os_selection}" | jq -c)
           fi
 
+          # This workflow comes from the PR merge ref, but the qemu-vm job
+          # runs the PR head's scripts.  A head from before a target was
+          # renamed only knows its old name, so test that head under it.
+          if ${{ github.event_name == 'pull_request' }}; then
+            renamed='{"freebsd15-2r": "freebsd15-1r"}'
+            for new in $(jq -r 'keys[]' <<< "$renamed"); do
+              if ! git grep -q -e "^  $new)" "$head" -- \
+                  .github/workflows/scripts/qemu-2-start.sh; then
+                os_json=$(jq -c --arg new "$new" --argjson map "$renamed" \
+                  'map(if . == $new then $map[$new] else . end)' <<< "$os_json")
+              fi
+            done
+          fi
+
           echo "os=$os_json" | tee -a "$GITHUB_OUTPUT"
           echo "ci_type=$ci_type" | tee -a "$GITHUB_OUTPUT"
 
@@ -122,7 +136,7 @@ jobs:
     name: qemu-x86
     needs: [ test-config ]
     if: >-
-      (github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
       github.repository != 'openzfs/zfs') &&
       needs.test-config.outputs.ci_type != 'docs'
     strategy:
@@ -132,7 +146,7 @@ jobs:
         # debian:  debian12, debian13, ubuntu22, ubuntu24, ubuntu26
         # misc:    archlinux, tumbleweed
         # FreeBSD variants of november 2025:
-        # FreeBSD Release: freebsd14-4r, freebsd15-1r
+        # FreeBSD Release: freebsd14-4r, freebsd15-2r
         # FreeBSD Stable:  freebsd14-5s, freebsd15-2s
         # FreeBSD Current: freebsd16-0c
         os: ${{ fromJson(needs.test-config.outputs.test_os) }}
@@ -159,10 +173,23 @@ jobs:
       timeout-minutes: 60
       run: .github/workflows/scripts/qemu-1-setup.sh
 
+    # freebsd-ci-image.yml keeps FreeBSD CI's test image cached, as its
+    # server can be very slow.  Take any revision: qemu-2-start.sh looks
+    # for a newer one.  Only that workflow saves it, in master's scope.
+    - name: Restore FreeBSD CI test image
+      if: env.REUSED_JOB == '' && matrix.os == 'freebsd16-0c'
+      uses: actions/cache/restore@v6
+      with:
+        path: ~/freebsd-ci-image
+        key: freebsd16-ci-image-
+        restore-keys: freebsd16-ci-image-
+
     - name: Start build machine
       if: env.REUSED_JOB == ''
       # The CURRENT fallback downloads a full test image from FreeBSD CI.
-      timeout-minutes: ${{ matrix.os == 'freebsd16-0c' && 90 || 20 }}
+      # Other FreeBSD jobs download an image and src.txz, each with an
+      # axel try and a curl fallback (qemu-2-start.sh), and install packages.
+      timeout-minutes: ${{ matrix.os == 'freebsd16-0c' && 90 || startsWith(matrix.os, 'freebsd') && 45 || 20 }}
       run: .github/workflows/scripts/qemu-2-start.sh ${{ matrix.os }}
 
     - name: Install dependencies
@@ -207,7 +234,7 @@ jobs:
 
   cleanup:
     if: >-
-      (github.event_name == 'pull_request' ||
+      (github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch' ||
       github.repository != 'openzfs/zfs') &&
       always()
     name: Cleanup
